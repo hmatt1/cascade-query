@@ -48,6 +48,7 @@ audit"; no defect is open.
 | G24 | A snapshot read sees collection contents as of the snapshot | Holds with limits | Strong |
 | G25 | A transaction applies completely or not at all | Holds with limits | Good, threads and tasks included |
 | G26 | A named collection is restored with the same contents after a restart | Holds with limits | Good, two engines and processes included |
+| G27 | Observational lifecycle hooks pair every `on_start` with `on_complete` without affecting results, caching, or locks | Holds with limits | Good (Hypothesis, threads and async included) |
 
 ## Core evaluation
 
@@ -1415,6 +1416,43 @@ and undone, in a transaction too, release at shutdown, an out-of-date copy,
 also after compaction, different collections and shared results, queries in
 two engines, two threads racing, another process holding the lock, a
 crashed holder).
+
+### G27. Observational lifecycle hooks
+
+Hooks registered with `engine.hooks(...)` or on `@engine.query(...)` observe
+query execution without changing results, recompute counts, early cutoff,
+or `Accumulator` effects.
+
+- **Strict pairing:** Every `on_start` fires a matching `on_complete` and
+  either `on_success` or `on_failure` (never both), including on cached
+  errors, uncached errors, `QueryCancelled`, async task cancellation, and
+  disk hydration (both values and cached errors). A `fixed_point=` cycle
+  fires once for the outer evaluation with `iterations` set on completion.
+- **Lock and dependency isolation:** Hooks always run outside internal
+  `GraphStore` locks with the active query runtime cleared, so inspecting
+  engine state or reading an input inside a hook cannot deadlock or record
+  a hidden dependency. Calling a query from inside a hook raises
+  `RuntimeError`.
+- **Exception isolation:** An exception raised inside a hook is reported as
+  a `RuntimeWarning` and does not abort the query or prevent subsequent
+  hooks from running.
+
+Limits: memory cache hits are skipped unless `include_cache_hits=True`;
+disk hydrations fire with `from_cache="disk"`. Hook callbacks may be
+invoked concurrently from worker threads under `compute_many` / `submit`
+and must be thread-safe. `QueryEvent` intentionally omits the cached result
+object so hooks cannot violate Rule 2 or retain large values past LRU
+eviction.
+
+Enforced by: `test_hooks.py` (lifecycle pairing, `include_cache_hits` and
+early bail-out, cached/uncached errors, sync and async disk hydration of
+values and errors, disk miss fall-through, `memoize=False`, snapshot
+revisions, TTL expiry, sync and async `fixed_point=` convergence /
+`CycleError` / `_EnterThroughHead`, `submit` cancellation, async task
+cancellation, per-query hooks and re-registration, exception isolation,
+sync/async re-entrancy guards, lock-safety and self-removal, input
+isolation, nested `compute_many`, multi-threaded register/remove churn, and
+Hypothesis pairing + non-interference against an unhooked engine).
 
 ---
 

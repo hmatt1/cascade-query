@@ -45,6 +45,7 @@ SHARDS: dict[str, list[str]] = {
     "small": [
         "_errors",
         "_graph_export",
+        "_hooks",
         "_runtime",
         "_scheduler",
         "_state",
