@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass
+from typing import ClassVar
 
 import pytest
 from hypothesis import given, settings
@@ -984,3 +986,105 @@ def test_fallback_sorted_kwargs_and_join_on_plain_iterables(engine):
 
     assert q.raw.__cascade_rewritten__
     assert q() == (["3", "1", "2"], "3-1-2")
+
+
+def test_frozen_dataclass_elements_stay_incremental(engine):
+    @dataclass(frozen=True)
+    class Tag:
+        label: str
+
+    @dataclass(frozen=True)
+    class SymbolRecord:
+        SCHEMA: ClassVar[int] = 1
+        uid: str
+        kind: str
+        tags: tuple[Tag, ...]
+
+    @dataclass(frozen=True, slots=True)
+    class SlottedRecord:
+        uid: str
+        value: int
+
+    d = CascadeDict(
+        engine,
+        {
+            "a": SymbolRecord("a", "component", (Tag("top"),)),
+            "b": SymbolRecord("b", "wire", ()),
+        },
+    )
+    slotted = CascadeDict(engine, {"x": SlottedRecord("x", 1)})
+
+    def is_component(rec: SymbolRecord) -> bool:
+        is_component.calls += 1
+        return rec.kind == "component"
+
+    is_component.calls = 0
+
+    @engine.query
+    def components():
+        return [r for r in d.values() if is_component(r)]
+
+    @engine.query
+    def slotted_list():
+        return [r for r in slotted.values() if r.value > 0]
+
+    assert components() == [SymbolRecord("a", "component", (Tag("top"),))]
+    assert is_component.calls == 2
+
+    # Updating one entry only runs the predicate on the changed entry.
+    d["c"] = SymbolRecord("c", "component", ())
+    assert len(components()) == 2
+    assert is_component.calls == 3
+
+    assert slotted_list() == [SlottedRecord("x", 1)]
+    slotted["y"] = SlottedRecord("y", 2)
+    assert slotted_list() == [SlottedRecord("x", 1), SlottedRecord("y", 2)]
+
+
+def test_unfrozen_or_non_eq_dataclasses_rebuild_safely(engine):
+    @dataclass
+    class MutableDC:
+        x: int
+
+    @dataclass(frozen=True)
+    class FrozenWithList:
+        items: list[int]
+
+    @dataclass(frozen=True)
+    class FrozenWithNan:
+        val: float
+
+    @dataclass(frozen=True, eq=False)
+    class FrozenNoEq:
+        x: int
+
+    @dataclass(frozen=True)
+    class FrozenExtraAttr:
+        x: int
+
+        def __post_init__(self) -> None:
+            object.__setattr__(self, "_extra", [])
+
+    xs = CascadeList(engine, [1, 2])
+
+    @engine.query
+    def q():
+        muts = [MutableDC(x) for x in xs]
+        muts[0].x = 99
+        with_lists = [FrozenWithList([x]) for x in xs]
+        with_lists[0].items.append(99)
+        extras = [FrozenExtraAttr(x) for x in xs]
+        extras[0]._extra.append(99)
+        no_eq_count = len({FrozenNoEq(1) for _ in xs})
+        nan_count = len({FrozenWithNan(float("nan")) for _ in xs})
+        return (
+            [m.x for m in muts],
+            [w.items for w in with_lists],
+            [e._extra for e in extras],
+            no_eq_count,
+            nan_count,
+        )
+
+    assert q() == ([99, 2], [[1, 99], [2]], [[99], []], 2, 2)
+    xs.append(3)
+    assert q() == ([99, 2, 3], [[1, 99], [2], [3]], [[99], [], []], 3, 3)

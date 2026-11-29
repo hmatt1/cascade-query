@@ -30,7 +30,7 @@ from __future__ import annotations
 import itertools
 import threading
 from bisect import bisect_left, bisect_right, insort
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as _dataclass_fields
 from typing import Any, Callable
 
 from ._collections import (
@@ -651,6 +651,17 @@ def _frozen(value: Any) -> bool:
         return True
     if isinstance(value, (tuple, frozenset)):
         return all(_frozen(item) for item in value)
+    cls = type(value)
+    params = getattr(cls, "__dataclass_params__", None)
+    if params is not None and params.frozen and params.eq:
+        dc_fields = _dataclass_fields(cls)
+        inst_dict = getattr(value, "__dict__", None)
+        if inst_dict is not None and len(inst_dict) != len(dc_fields):
+            return False
+        return all(
+            hasattr(value, f.name) and _frozen(getattr(value, f.name))
+            for f in dc_fields
+        )
     return False
 
 
