@@ -61,7 +61,29 @@ def example_walkthrough():
     del prices["basic"]
     print(f"  report: {price_report()}")
 
-    print("Step 6: The pipelines are visible on the graph")
+    print("Step 6: Incremental flatmap over nested collections")
+    pkg_tags = CascadeDict(
+        engine,
+        {
+            "core": ("fast", "public"),
+            "util": ("internal",),
+        },
+    )
+
+    @engine.query
+    def public_tags() -> list[str]:
+        return [
+            f"{pkg}:{tag}"
+            for pkg, tags in pkg_tags.items()
+            for tag in tags
+            if tag != "internal"
+        ]
+
+    print(f"  initial: {public_tags()}")
+    pkg_tags["cli"] = ("public", "interactive")
+    print(f"  after adding cli: {public_tags()}")
+
+    print("Step 7: The pipelines are visible on the graph")
     for pipe in engine.inspect_pipelines():
         stages = " -> ".join(pipe["stages"]) or "(none)"
         print(

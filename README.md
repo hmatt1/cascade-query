@@ -449,7 +449,7 @@ with engine.hooks(
 
 ## 7. Incremental Collections & Native Map/Reduce
 
-`CascadeList`, `CascadeSet`, and `CascadeDict` behave like their builtin counterparts, but every mutation appends a diff to an event log. Queries written with ordinary single-`for` comprehensions and reducers are rewritten at registration time into incremental pipelines that consume only new diffs. Appending one element to a list of a million reruns your mapping function once.
+`CascadeList`, `CascadeSet`, and `CascadeDict` behave like their builtin counterparts, but every mutation appends a diff to an event log. Queries written with ordinary comprehensions (including nested `for` flatmap comprehensions) and reducers are rewritten at registration time into incremental pipelines that consume only new diffs. Appending one element to a list of a million reruns your mapping function once.
 
 ```python
 from cascade import Engine, CascadeList
@@ -475,7 +475,7 @@ long_doc_count()      # processes only "delta"
 
 ### What gets rewritten
 
-Rewriting covers comprehensions with a single `for` clause (`[...]`, `{...}`, `{k: v ...}`), `map`, `filter`, `reversed`, and reducers: `sum`, `len`, `min`, `max`, `any`, `all`, `sorted`, `list`, `set`, `dict`, and string-literal `.join`.
+Rewriting covers comprehensions with one or more `for` clauses (`[...]`, `{...}`, `{k: v ...}` — including nested `for` flatmap comprehensions such as `[item for group in groups.values() for item in group if ...]`), `map`, `filter`, `reversed`, and reducers: `sum`, `len`, `min`, `max`, `any`, `all`, `sorted`, `list`, `set`, `dict`, and string-literal `.join`.
 
 A rewritten expression returns exactly what the same Python returns: the same value, with the same type, the same choice between equal elements, and the same exception when Python raises one. Where an incremental update cannot guarantee that, the reducer does more work instead of returning something else.
 
@@ -493,7 +493,7 @@ A rewritten expression returns exactly what the same Python returns: the same va
 *   `any` and `all` evaluate every element, where Python stops at the first that decides the result. If an element raises, Cascade evaluates the expression the plain way instead, so `any(1 / z for z in zs)` over `[1, 0]` is `True` as in Python. The same goes for any exception inside a rewritten expression: the plain evaluation decides what is returned or raised, and it is what runs on each call while the offending element is in the collection.
 *   `len(...)` is rewritten for a list comprehension or a collection. `len(map(...))` and `len(filter(...))` raise `TypeError`, as in Python.
 
-*   Arbitrary `for` loops and comprehensions with more than one `for` are never rewritten, but invalidate through read tracking.
+*   Arbitrary `for` loops are never rewritten, but invalidate through read tracking. Nested `for` comprehensions are rewritten into a `"flatmap"` stage over the outer collection's diffs; if an inner iterable itself reads another Cascade collection, the pipeline falls back to rebuilding on every run so results stay exact.
 *   A `CascadeSet` iterates in insertion order (like a dict's keys), everywhere: rewritten comprehensions and reducers, `for` loops, helper functions, `list(s)`, `repr`, snapshots and restarts. A plain `set` built from it (`set(s)`, `s.copy()`, `s | t`) iterates in the builtin's own order.
 *   A comprehension with an assignment expression (`:=`) in its element or `if` clauses is left as written, so the name is bound in the query as in Python. So is a comprehension or reducer nested inside a comprehension that is left as written (for example one with two `for` clauses) when it uses that comprehension's loop variable.
 *   If an element, filter or `key=` function pushes to an `Accumulator` (or calls a query that does), the expression is evaluated as plain Python from the first run on which that happens, so the effects are exactly Python's, in Python's order; such an expression is no longer incremental.

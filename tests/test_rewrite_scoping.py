@@ -189,6 +189,6 @@ def test_nested_pipeline_that_needs_no_loop_variable_is_still_rewritten(
     plain = engine.query(body, name=f"plain:{body_name}", incremental_per_element=False)
     assert getattr(q.raw, "__cascade_rewritten__", False)
     assert q() == plain()
-    assert [p["reducer"] for p in engine.inspect_pipelines()] == ["sum"]
+    assert [p["reducer"] for p in engine.inspect_pipelines()] == ["list", "sum"]
     ys.append(5)
     assert q() == plain()

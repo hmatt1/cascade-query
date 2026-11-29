@@ -273,9 +273,17 @@ class _Rewriter(ast.NodeTransformer):
 
     def _unsafe(self, stages: list[tuple[Any, ...]]) -> bool:
         """Whether moving ``stages`` into helpers would change what they do."""
-        return self._hides_loop_names(stages) or self._changes_locals(
-            [stage[-1] for stage in stages if len(stage) > 1]
-        )
+        exprs: list[ast.expr] = []
+        for stage in stages:
+            if stage[0] == "comp_flatmap":
+                _, _, inner_gens, body = stage
+                for g in inner_gens:
+                    exprs.append(g.iter)
+                    exprs.extend(g.ifs)
+                exprs.append(body)
+            elif len(stage) > 1:
+                exprs.append(stage[-1])
+        return self._hides_loop_names(stages) or self._changes_locals(exprs)
 
     def _changes_locals(self, exprs: list[ast.expr]) -> bool:
         """Whether a stage, filter or key changes a local of the query.
@@ -307,6 +315,22 @@ class _Rewriter(ast.NodeTransformer):
             return False
         hidden = frozenset().union(*self._comp_scopes)
         for stage in stages:
+            if stage[0] == "comp_flatmap":
+                _, target, inner_gens, body = stage
+                bound = set(_store_names(target))
+                for g in inner_gens:
+                    for name in _load_names(g.iter):
+                        if name in hidden and name not in bound:
+                            return True
+                    bound.update(_store_names(g.target))
+                    for cond in g.ifs:
+                        for name in _load_names(cond):
+                            if name in hidden and name not in bound:
+                                return True
+                for name in _load_names(body):
+                    if name in hidden and name not in bound:
+                        return True
+                continue
             if stage[0] not in ("comp_map", "comp_filter"):
                 continue
             _, target, body = stage
@@ -369,6 +393,20 @@ class _Rewriter(ast.NodeTransformer):
                 stage_nodes.append(
                     ast.Tuple(
                         elts=[ast.Constant(kind), self.visit(stage[1])], ctx=ast.Load()
+                    )
+                )
+            elif kind == "comp_flatmap":
+                _, target, inner_gens, body = stage
+                gen_exp = ast.GeneratorExp(elt=body, generators=inner_gens)
+                ast.copy_location(gen_exp, node)
+                fn_name = self._synthesize(target, gen_exp, node)
+                stage_nodes.append(
+                    ast.Tuple(
+                        elts=[
+                            ast.Constant("flatmap"),
+                            ast.Name(id=fn_name, ctx=ast.Load()),
+                        ],
+                        ctx=ast.Load(),
                     )
                 )
             else:  # comp_map / comp_filter: synthesize a one-item function
@@ -435,36 +473,40 @@ class _Rewriter(ast.NodeTransformer):
 
 def _decompose_comp(
     comp: ast.ListComp | ast.GeneratorExp | ast.SetComp | ast.DictComp,
-    elt: ast.expr | None,
+    elt: ast.expr,
 ) -> tuple[ast.expr, list[tuple[Any, ...]]] | object:
-    """Turn a single-generator comprehension into (source, stages).
-
-    ``elt`` of None means the element passes through unchanged (identity).
-    """
-    if len(comp.generators) != 1:
+    """Turn a comprehension (single or nested ``for``) into (source, stages)."""
+    if any(g.is_async for g in comp.generators):
         return _ABORT
-    gen = comp.generators[0]
-    if gen.is_async:
-        return _ABORT
-    moved = [*gen.ifs, *([] if elt is None else [elt])]
+    gen0 = comp.generators[0]
+    inner_gens = comp.generators[1:]
+    moved: list[ast.expr] = [*gen0.ifs, elt]
+    for g in inner_gens:
+        moved.append(g.iter)
+        moved.extend(g.ifs)
     if any(isinstance(n, ast.NamedExpr) for part in moved for n in ast.walk(part)):
         # ``:=`` in a comprehension binds in the enclosing function. Moved
         # into a helper it would bind there and be lost (D30).
         return _ABORT
-    if _closes_over(moved, set(_store_names(gen.target))):
+    loop_names: set[str] = set()
+    for g in comp.generators:
+        loop_names.update(_store_names(g.target))
+    if _closes_over(moved, loop_names):
         return _ABORT
-    inner = _match_pipeline(gen.iter)
+    inner = _match_pipeline(gen0.iter)
     if inner is _ABORT:
         return _ABORT
     source, stages = inner
-    for cond in gen.ifs:
-        stages.append(("comp_filter", gen.target, cond))
-    if elt is not None and not (
+    for cond in gen0.ifs:
+        stages.append(("comp_filter", gen0.target, cond))
+    if inner_gens:
+        stages.append(("comp_flatmap", gen0.target, inner_gens, elt))
+    elif not (
         isinstance(elt, ast.Name)
-        and isinstance(gen.target, ast.Name)
-        and elt.id == gen.target.id
+        and isinstance(gen0.target, ast.Name)
+        and elt.id == gen0.target.id
     ):
-        stages.append(("comp_map", gen.target, elt))
+        stages.append(("comp_map", gen0.target, elt))
     return source, stages
 
 

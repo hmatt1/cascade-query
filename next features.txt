@@ -6,8 +6,8 @@
    - Avoids threading arguments through every intermediate query while automatically folding the context value into the cache key only for queries that read it.
 
 3. Incremental Collection API Extensions
-   - Extend `CascadeList`, `CascadeSet`, and `CascadeDict` incremental pipelines beyond single-`for` comprehensions and reducers.
-   - Candidates: incremental `groupby`, `flatmap` (nested `for` clauses), and incremental joins across multiple collections.
+   - Extend `CascadeList`, `CascadeSet`, and `CascadeDict` incremental pipelines further (nested `for` flatmap is implemented).
+   - Remaining candidates: incremental `groupby` and incremental joins across multiple collections.
 
 4. Pluggable Storage Backends
    - Expose a public, documented cache backend protocol (building on `DiskCacheProtocol`) so users can plug in custom or ephemeral stores (e.g. Redis) without maintaining heavy third-party backends in core.

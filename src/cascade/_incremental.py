@@ -679,6 +679,51 @@ def _watch_frozen(
     return watched
 
 
+def _fuse_flatmap(stages: tuple[tuple[Any, ...], ...]) -> Callable[[Any], list[Any]]:
+    """Fuse stages containing at least one ``flatmap`` into an outer->list expander."""
+    fns = [
+        (kind, fn)
+        for kind, *rest in stages
+        if kind not in ("reverse", "materialize")
+        for fn in rest
+    ]
+
+    def expand(value: Any) -> list[Any]:
+        items: list[Any] = [value]
+        for kind, fn in fns:
+            if not items:
+                return []
+            if kind == "filter":
+                items = [x for x in items if fn(x)]
+            elif kind == "map":
+                items = [fn(x) for x in items]
+            else:  # flatmap
+                out: list[Any] = []
+                for x in items:
+                    out.extend(fn(x))
+                items = out
+        return items
+
+    return expand
+
+
+def _watch_frozen_flatmap(
+    expand: Callable[[Any], list[Any]], unfrozen: list[bool]
+) -> Callable[[Any], list[Any]]:
+    """``expand`` that notes in ``unfrozen`` any emitted value that is not ``_frozen``."""
+
+    def watched(value: Any) -> list[Any]:
+        items = expand(value)
+        if not unfrozen:
+            for item in items:
+                if not _frozen(item):
+                    unfrozen.append(True)
+                    break
+        return items
+
+    return watched
+
+
 @dataclass
 class _PipelineState:
     reducer: _Reducer
@@ -686,6 +731,9 @@ class _PipelineState:
     last_rev: int = 0
     # Elements the collection holds at ``last_rev``, filtered out or not.
     count: int = 0
+    # Flatmap pipelines emit composite ``(outer_uid, idx)`` items per outer uid.
+    flatmap: bool = False
+    child_counts: dict[Any, int] = field(default_factory=dict)
     # Uids of elements whose stage, key function or reducer step raised.
     # They are in the collection but not in the reducer. While there are any,
     # the reducer's result is not the expression's: plain evaluation decides
@@ -762,7 +810,25 @@ class IncrementalRuntime:
         if resolved is None:
             return _fallback(reducer_name, source, stages, reducer_args)
         collection, view = resolved
-        reverse = sum(1 for st in stages if st[0] == "reverse") % 2 == 1
+        flatmap_indices = [i for i, st in enumerate(stages) if st[0] == "flatmap"]
+        has_flatmap = bool(flatmap_indices)
+        if has_flatmap:
+            first_fm, last_fm = flatmap_indices[0], flatmap_indices[-1]
+            # A ``reverse`` strictly between two flatmaps reverses the
+            # intermediate stream; fall back to plain Python for that rare case.
+            if any(
+                st[0] == "reverse" for st in stages[first_fm + 1 : last_fm]
+            ):  # pragma: no cover
+                return _fallback(reducer_name, source, stages, reducer_args)
+            outer_reverse = (
+                sum(1 for st in stages[:first_fm] if st[0] == "reverse") % 2 == 1
+            )
+            reverse = (
+                sum(1 for st in stages[last_fm + 1 :] if st[0] == "reverse") % 2 == 1
+            )
+        else:
+            outer_reverse = False
+            reverse = sum(1 for st in stages if st[0] == "reverse") % 2 == 1
         if any(st[0] == "reverse" for st in stages) and isinstance(
             collection, CascadeSet
         ):
@@ -782,11 +848,18 @@ class IncrementalRuntime:
             return _fallback(
                 reducer_name, _items_at(core, view, head), stages, reducer_args
             )
-        fused = _fuse(stages)
-        # Values the result hands out that the query body could change.
         unfrozen: list[bool] = []
-        if reducer_name in _HANDS_OUT_VALUES and any(st[0] == "map" for st in stages):
-            fused = _watch_frozen(fused, unfrozen)
+        if has_flatmap:
+            fused: Any = _fuse_flatmap(stages)
+            if reducer_name in _HANDS_OUT_VALUES:
+                fused = _watch_frozen_flatmap(fused, unfrozen)
+        else:
+            fused = _fuse(stages)
+            # Values the result hands out that the query body could change.
+            if reducer_name in _HANDS_OUT_VALUES and any(
+                st[0] == "map" for st in stages
+            ):
+                fused = _watch_frozen(fused, unfrozen)
         fingerprint = _env_fingerprint(
             [fn for kind, *rest in stages if kind != "reverse" for fn in rest]
             + ([reducer_args["key"]] if callable(reducer_args.get("key")) else []),
@@ -825,6 +898,8 @@ class IncrementalRuntime:
                         view,
                         fused,
                         head,
+                        flatmap=has_flatmap,
+                        outer_reverse=outer_reverse,
                     )
                     self._states[state_key] = state
                 else:
@@ -841,10 +916,17 @@ class IncrementalRuntime:
                             view,
                             fused,
                             head,
+                            flatmap=has_flatmap,
+                            outer_reverse=outer_reverse,
                         )
                         self._states[state_key] = state
                     else:
-                        self._ingest(state, core, view, fused, diffs)
+                        if has_flatmap:
+                            self._ingest_flatmap(
+                                state, core, view, fused, diffs, outer_reverse
+                            )
+                        else:
+                            self._ingest(state, core, view, fused, diffs)
                         state.last_rev = head
                 if read_base >= 0 and evaluator.current_frame_read_count() > read_base:
                     # A stage or key function read tracked engine state
@@ -867,12 +949,25 @@ class IncrementalRuntime:
                 self._record_info(
                     state_key, site, reducer_name, core, view, stages, state
                 )
-                ctx = _FinalizeCtx(
-                    order=lambda: _order_at(core, head),
-                    reverse=reverse,
-                    args=reducer_args,
-                    positions=lambda uids: _positions_at(core, head, uids),
-                )
+                if has_flatmap:
+                    child_counts = state.child_counts
+                    ctx = _FinalizeCtx(
+                        order=lambda: _flat_order_at(
+                            core, head, child_counts, outer_reverse
+                        ),
+                        reverse=reverse,
+                        args=reducer_args,
+                        positions=lambda uids: _flat_positions_at(
+                            core, head, uids, outer_reverse
+                        ),
+                    )
+                else:
+                    ctx = _FinalizeCtx(
+                        order=lambda: _order_at(core, head),
+                        reverse=reverse,
+                        args=reducer_args,
+                        positions=lambda uids: _positions_at(core, head, uids),
+                    )
                 answered = False
                 if not state.failed:
                     result = state.reducer.result(ctx)
@@ -925,15 +1020,91 @@ class IncrementalRuntime:
         fingerprint: Any,
         core: Any,
         view: str | None,
-        fused: Callable[[Any], tuple[bool, Any]],
+        fused: Any,
         head: int,
+        *,
+        flatmap: bool = False,
+        outer_reverse: bool = False,
     ) -> _PipelineState:
         reducer = _REDUCERS[reducer_name](reducer_args, reverse)
-        state = _PipelineState(reducer=reducer, env_fp=fingerprint)
+        state = _PipelineState(reducer=reducer, env_fp=fingerprint, flatmap=flatmap)
         contents = _raw_at(core, head)
-        self._ingest(state, core, view, fused, _synthetic_inserts(core.kind, contents))
+        if flatmap:
+            self._ingest_flatmap(
+                state,
+                core,
+                view,
+                fused,
+                _synthetic_inserts(core.kind, contents),
+                outer_reverse,
+            )
+        else:
+            self._ingest(
+                state, core, view, fused, _synthetic_inserts(core.kind, contents)
+            )
         state.last_rev = head
         return state
+
+    def _ingest_flatmap(
+        self,
+        state: _PipelineState,
+        core: Any,
+        view: str | None,
+        expand: Callable[[Any], list[Any]],
+        diffs: list[dict[str, Any]],
+        outer_reverse: bool,
+    ) -> None:
+        reducer = state.reducer
+        failed = state.failed
+        child_counts = state.child_counts
+        for diff in diffs:
+            for op, uid, item in _events(core.kind, view, diff, state):
+                if op == "remove":
+                    state.count -= 1
+                    old_n = child_counts.pop(uid, 0)
+                    for i in range(old_n):
+                        reducer.discard((uid, i))
+                    if failed:
+                        failed.discard(uid)
+                    continue
+                if op == "replace":
+                    if failed:
+                        failed.discard(uid)
+                    old_n = child_counts.pop(uid, 0)
+                    for i in range(old_n):
+                        reducer.discard((uid, i))
+                    added = 0
+                    try:
+                        emitted = expand(item)
+                        for i, mapped in enumerate(emitted):
+                            reducer.add((uid, i), mapped, False)
+                            added = i + 1
+                        child_counts[uid] = added
+                    except QueryCancelled:
+                        raise
+                    except Exception:
+                        for j in range(added):
+                            reducer.discard((uid, j))
+                        child_counts[uid] = 0
+                        failed.add(uid)
+                    continue
+                index = diff.get("index")
+                appended = not outer_reverse and (index is None or index == state.count)
+                state.count += 1
+                added = 0
+                try:
+                    emitted = expand(item)
+                    for i, mapped in enumerate(emitted):
+                        reducer.add((uid, i), mapped, appended)
+                        added = i + 1
+                    child_counts[uid] = added
+                except QueryCancelled:
+                    raise
+                except Exception:
+                    for j in range(added):
+                        reducer.discard((uid, j))
+                    child_counts[uid] = 0
+                    failed.add(uid)
 
     def _ingest(
         self,
@@ -1021,7 +1192,7 @@ class IncrementalRuntime:
                 reducer=reducer_name,
                 stages=logical,
                 fused_stage_count=1
-                if any(k in ("map", "filter") for k in logical)
+                if any(k in ("map", "filter", "flatmap") for k in logical)
                 else 0,
             )
             self._info[state_key] = info
@@ -1124,6 +1295,27 @@ def _positions_at(core: Any, head: int, uids: list[Any]) -> dict[Any, int]:
                 return {uid: index(uid) for uid in uids}
     order = _order_at(core, head)
     return dict(zip(order, range(len(order))))
+
+
+def _flat_order_at(
+    core: Any, head: int, child_counts: dict[Any, int], outer_reverse: bool
+) -> list[Any]:
+    """Composite ``(outer_uid, idx)`` uids in flat iteration order."""
+    outer = _order_at(core, head)
+    if outer_reverse:
+        outer = outer[::-1]
+    return [(ouid, i) for ouid in outer for i in range(child_counts.get(ouid, 0))]
+
+
+def _flat_positions_at(
+    core: Any, head: int, uids: list[Any], outer_reverse: bool
+) -> dict[Any, tuple[int, int]]:
+    """Sortable ``(outer_pos, inner_idx)`` position keys for composite uids."""
+    outer_uids = list({ouid for ouid, _ in uids})
+    outer_pos = _positions_at(core, head, outer_uids)
+    if outer_reverse:
+        return {(ouid, i): (-outer_pos[ouid], i) for ouid, i in uids}
+    return {(ouid, i): (outer_pos[ouid], i) for ouid, i in uids}
 
 
 def _items_at(core: Any, view: str | None, head: int) -> list[Any]:
@@ -1258,6 +1450,9 @@ def _fallback(
             it = list(it)  # where a list comprehension ends (D37)
         elif st[0] == "map":
             it = map(st[1], it)
+        elif st[0] == "flatmap":
+            fn = st[1]
+            it = (item for x in it for item in fn(x))
         else:
             it = filter(st[1], it)
         staged = True
