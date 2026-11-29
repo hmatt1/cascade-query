@@ -1,42 +1,22 @@
+1. Input Validation Hooks
+   - Allow attaching pre-flight validators (e.g. `validator=`) directly to `@engine.input`. Bad data is rejected in `.set()` (and atomically in `engine.transaction()`) before it taints the dependency graph or bumps the revision.
 
+2. Scoped Context / Environment Injection
+   - Tracked `contextvars`-backed context objects (e.g. `engine.context("locale", default="en")` with scoped overrides) for per-request/per-task values like auth tokens, locale settings, or feature flags.
+   - Avoids threading arguments through every intermediate query while automatically folding the context value into the cache key only for queries that read it.
 
-  7. Native Map/Reduce API: A specialized API for incrementally mapping over large lists and reducing the results, where changing one item in the list only
-  re-maps that single item and updates the final reduction in O(1) or O(log n) time.  First-class higher-order functions built into the engine (engine.map, engine.filter). The engine would deeply
-  understand these operations and automatically apply optimizations, like pushing filters up the graph to prevent unnecessary computations early.
+3. Incremental Collection API Extensions
+   - Extend `CascadeList`, `CascadeSet`, and `CascadeDict` incremental pipelines beyond single-`for` comprehensions and reducers.
+   - Candidates: incremental `groupby`, `flatmap` (nested `for` clauses), and incremental joins across multiple collections.
 
+4. Pluggable Storage Backends
+   - Expose a public, documented cache backend protocol (building on `DiskCacheProtocol`) so users can plug in custom or ephemeral stores (e.g. Redis) without maintaining heavy third-party backends in core.
 
+5. Disk Cache Blob Compression
+   - Optional compression (e.g. Zstandard / LZ4) for large serialized objects (ASTs, string blobs, arrays) stored in the persistent disk cache to reduce disk footprint and I/O.
 
-2.  Native hooks - on_start, on_success, on_failure, on_complete, etc
-    Input Validation Hooks: Allow attaching pre-flight validators directly to inputs. This ensures bad data is rejected before it taints the dependency graph and forces a recompute.
-
-
-
-7. Priority-Based Execution Scheduling
-
-Add a ⁠priority⁠ integer flag to the task decorator.
-
-A priority queue dictates the execution order when multiple nodes are ready for evaluation simultaneously. The engine processes high-priority nodes first to accelerate the final output generation.
-
-
-  4.b Graph Optimization Passes (Query Fusion): An optimizer that analyzes the dependency graph before execution and automatically "fuses" adjacent, simple
-  mapping queries into a single execution step to reduce Python function call overhead. It's kind of like "inlining" pass-through quyeries?
-
-
-  15.  More Storage Backends: MDBX and SQLite exist (cache_backend=); still open: RocksDB, or ephemeral in-memory stores like Redis.
-
-
-  4. Memory Compression: Automatically compress large objects (like large ASTs or string blobs) in the in-memory LRU cache using LZ4 or Zstandard to
-  drastically reduce RAM usage while keeping retrieval fast.
-
-  11. Context/Environment Injection: Allow passing implicit "Context" objects (like Authentication tokens, locale settings, or feature flags) down the
-  graph without having to pass them as explicit arguments to every single query function. Like have a global context that can set and read values?
-
-
-  17. Distributed Task Queue Integration: Native adapters for Celery, RQ, or Temporal so that a cascade graph can be constructed where nodes are actually
-  distributed tasks in a queue.
-
-18. add ability to export diagram as a png using https://github.com/MohammadRaziei/mermaidx
-
+6. Diagram Image Export (PNG/SVG)
+   - Add an optional helper to export dependency graphs as PNG/SVG using https://github.com/MohammadRaziei/mermaidx.
 
 
 Complete all of the following:
@@ -46,4 +26,3 @@ Complete all of the following:
 - Update the README so it accurately reflects the current behavior, including the new feature.
 - Run the linter and resolve any issues so it passes cleanly.
 - Commit and push
-

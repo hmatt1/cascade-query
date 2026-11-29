@@ -14,7 +14,7 @@ import types
 import warnings
 import weakref
 from collections.abc import Iterator as _IteratorABC
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from . import _canonical, _disk_cache, _keys
 from ._disk_cache import DiskCacheProtocol
@@ -29,6 +29,7 @@ from ._errors import (
     UnencodableValueError,
     EventLoopBlockedError,
 )
+from ._hooks import CacheSource, HookRegistry, HookSession, QueryEvent
 from ._runtime import UNSET, RuntimeFrame, RuntimeState
 from ._state import (
     Dependency,
@@ -527,12 +528,17 @@ class Evaluator:
         *,
         disk: DiskCacheProtocol | None = None,
         get_executor: Callable[[], concurrent.futures.Executor] | None = None,
+        hooks: HookRegistry | None = None,
     ) -> None:
         self._store = store
         self._disk = disk
         self._get_executor = get_executor
+        self._hooks = hooks if hooks is not None else HookRegistry()
         self._runtime_var: contextvars.ContextVar[RuntimeState | None] = (
             contextvars.ContextVar("cascade_runtime", default=None)
+        )
+        self._in_hook_var: contextvars.ContextVar[bool] = contextvars.ContextVar(
+            "cascade_in_hook", default=False
         )
         # Keys currently being verified against the disk cache in this context.
         # Guards against unbounded recursion if a corrupted store ever encodes
@@ -930,6 +936,94 @@ class Evaluator:
         self._store.trace_event("input_read", key)
         return version.value
 
+    def _dispatch_hooks(
+        self,
+        entries: list[Any],
+        phase: Literal["on_start", "on_success", "on_failure", "on_complete"],
+        event: QueryEvent,
+    ) -> None:
+        rt_token = self._runtime_var.set(None)
+        hook_token = self._in_hook_var.set(True)
+        try:
+            HookRegistry.dispatch(entries, phase, event)
+        finally:
+            self._in_hook_var.reset(hook_token)
+            self._runtime_var.reset(rt_token)
+
+    def _begin_hook_session(
+        self, key: QueryKey, revision: int, *, cache_hit: bool = False
+    ) -> HookSession | None:
+        entries = self._hooks.snapshot_for(key[1], cache_hit=cache_hit)
+        if not entries:
+            return None
+        args, kwargs = _keys.call_parts(key[2])
+        start_ns = HookRegistry.now_ns()
+        event = QueryEvent(
+            query_name=key[1],
+            args=args,
+            kwargs=kwargs,
+            revision=revision,
+            from_cache="memory" if cache_hit else "none",
+        )
+        self._dispatch_hooks(entries, "on_start", event)
+        return HookSession(
+            entries=entries,
+            query_name=key[1],
+            args=args,
+            kwargs=kwargs,
+            revision=revision,
+            start_ns=start_ns,
+        )
+
+    def _finish_hook_session(
+        self,
+        session: HookSession | None,
+        *,
+        from_cache: CacheSource = "none",
+        error: BaseException | None = None,
+        cancelled: bool = False,
+        iterations: int | None = None,
+    ) -> None:
+        if session is None or session.finished:
+            return
+        session.finished = True
+        duration_ns = HookRegistry.now_ns() - session.start_ns
+        event = QueryEvent(
+            query_name=session.query_name,
+            args=session.args,
+            kwargs=session.kwargs,
+            revision=session.revision,
+            from_cache=from_cache,
+            duration_ns=duration_ns,
+            error=error,
+            cancelled=cancelled,
+            iterations=iterations,
+        )
+        if error is not None or cancelled:
+            self._dispatch_hooks(session.entries, "on_failure", event)
+        else:
+            self._dispatch_hooks(session.entries, "on_success", event)
+        self._dispatch_hooks(session.entries, "on_complete", event)
+
+    def _emit_memory_hit_hook(
+        self,
+        key: QueryKey,
+        revision: int,
+        entry: MemoEntry,
+        *,
+        need_value: bool,
+        hook: HookSession | None = None,
+    ) -> None:
+        if hook is not None:
+            self._finish_hook_session(hook, from_cache="memory", error=entry.error)
+            return
+        if need_value and self._hooks.has_cache_hit_hooks:
+            session = self._begin_hook_session(key, revision, cache_hit=True)
+            if session is not None:
+                self._finish_hook_session(
+                    session, from_cache="memory", error=entry.error
+                )
+
     def query_call(
         self,
         query_id: str,
@@ -941,6 +1035,8 @@ class Evaluator:
         cancel_epoch: int | None = None,
         need_value: bool = True,
     ) -> Any:
+        if self._in_hook_var.get():
+            raise RuntimeError("cannot call a query from inside a lifecycle hook")
         runtime = self._runtime_var.get()
         if runtime is None:
             pinned = self._store.pin_snapshot(snapshot)
@@ -996,6 +1092,8 @@ class Evaluator:
         cancel_epoch: int | None = None,
         need_value: bool = True,
     ) -> Any:
+        if self._in_hook_var.get():
+            raise RuntimeError("cannot call a query from inside a lifecycle hook")
         runtime = self._runtime_var.get()
         if runtime is None:
             pinned = self._store.pin_snapshot(snapshot)
@@ -1049,6 +1147,7 @@ class Evaluator:
         *,
         need_value: bool = True,
         _routed: bool = False,
+        _hook: HookSession | None = None,
     ) -> tuple[MemoEntry, bool]:
         # Both are None outside fixed-point cycles and verification.
         provisional = runtime.provisional
@@ -1059,6 +1158,7 @@ class Evaluator:
         if runtime.outer is not None:
             self._refuse_reentry(runtime, key)
         foreign = False
+        hit: MemoEntry | None = None
         with self._store.lock:
             existing = self._store.memos.get(key)
             is_memoized = self._store.lookup_query_memoize(key[1])
@@ -1079,12 +1179,21 @@ class Evaluator:
                         existing.verified_at = runtime.snapshot.revision
                         self._store.trace_event("cache_hit", key)
                         if is_memoized or not need_value:
-                            return existing, True
-                if not foreign:
+                            hit = existing
+                if hit is None and not foreign:
                     self._store.pin_memo_verification_locked(key)
 
+        if hit is not None:
+            self._emit_memory_hit_hook(
+                key,
+                runtime.snapshot.revision,
+                hit,
+                need_value=need_value,
+                hook=_hook,
+            )
+            return hit, True
         if foreign:
-            return self.recompute(key, fn, runtime), False
+            return self.recompute(key, fn, runtime, _hook=_hook), False
         if existing is not None:
             # The dependency walk runs WITHOUT the store lock. It can reach a
             # dependency another thread is computing and block on that
@@ -1099,6 +1208,13 @@ class Evaluator:
                 self._commit_green(key, existing, runtime.snapshot.revision)
                 self._store.trace_event("cache_green", key)
                 if is_memoized or not need_value:
+                    self._emit_memory_hit_hook(
+                        key,
+                        runtime.snapshot.revision,
+                        existing,
+                        need_value=need_value,
+                        hook=_hook,
+                    )
                     return existing, True
 
         agent = _get_ident()
@@ -1116,6 +1232,13 @@ class Evaluator:
 
         if finished is not None:
             self._store.trace_event("cache_hit", key)
+            self._emit_memory_hit_hook(
+                key,
+                runtime.snapshot.revision,
+                finished,
+                need_value=need_value,
+                hook=_hook,
+            )
             return finished, True
         if waiter_future is not None:
             if waits is None:
@@ -1157,18 +1280,33 @@ class Evaluator:
             elif self._from_another_run(result, runtime):
                 return self._run_instead_of_waiting(key, fn, runtime, slot), False
             else:
+                self._emit_memory_hit_hook(
+                    key,
+                    runtime.snapshot.revision,
+                    result,
+                    need_value=need_value,
+                    hook=_hook,
+                )
                 return result, True
-            return self.compute_or_get_memo(key, fn, runtime, need_value=need_value)
+            return self.compute_or_get_memo(
+                key, fn, runtime, need_value=need_value, _hook=_hook
+            )
 
         redirect: QueryKey | None = None
+        hook = (
+            _hook
+            if _hook is not None
+            else self._begin_hook_session(key, runtime.snapshot.revision)
+        )
         try:
             hydrated: MemoEntry | None = None
             if self._disk is not None and existing is None and is_memoized:
                 hydrated = self._try_hydrate_from_disk(key, runtime)
             if hydrated is not None:
                 self._release_in_flight(in_flight_key, slot, result=hydrated)
+                self._finish_hook_session(hook, from_cache="disk", error=hydrated.error)
                 return hydrated, True
-            result = self.recompute(key, fn, runtime, routed=_routed)
+            result = self.recompute(key, fn, runtime, routed=_routed, _hook=hook)
         except _EnterThroughHead as exc:
             self._release_in_flight(in_flight_key, slot, exc=exc)
             if exc.member != key:
@@ -1178,13 +1316,19 @@ class Evaluator:
             self._release_in_flight(
                 in_flight_key, slot, exc=exc, failed=self._failed_run(runtime, exc)
             )
+            self._finish_hook_session(
+                hook,
+                from_cache="none",
+                error=exc,
+                cancelled=isinstance(exc, QueryCancelled),
+            )
             raise
         if redirect is not None:
             # Outside the except clause, so that what this raises does not
             # carry the redirect as its context.
             self._enter_cycle_through_head(redirect, runtime)
             return self.compute_or_get_memo(
-                key, fn, runtime, need_value=need_value, _routed=True
+                key, fn, runtime, need_value=need_value, _routed=True, _hook=hook
             )
         if result.cycle_heads is not None:
             # Provisional: good for this runtime only. Callers on other
@@ -1204,6 +1348,7 @@ class Evaluator:
         *,
         need_value: bool = True,
         _routed: bool = False,
+        _hook: HookSession | None = None,
     ) -> tuple[MemoEntry, bool]:
         # Both are None outside fixed-point cycles and verification.
         provisional = runtime.provisional
@@ -1214,6 +1359,7 @@ class Evaluator:
         if runtime.outer is not None:
             self._refuse_reentry(runtime, key)
         foreign = False
+        hit: MemoEntry | None = None
         with self._store.lock:
             existing = self._store.memos.get(key)
             is_memoized = self._store.lookup_query_memoize(key[1])
@@ -1234,12 +1380,21 @@ class Evaluator:
                         existing.verified_at = runtime.snapshot.revision
                         self._store.trace_event("cache_hit", key)
                         if is_memoized or not need_value:
-                            return existing, True
-                if not foreign:
+                            hit = existing
+                if hit is None and not foreign:
                     self._store.pin_memo_verification_locked(key)
 
+        if hit is not None:
+            self._emit_memory_hit_hook(
+                key,
+                runtime.snapshot.revision,
+                hit,
+                need_value=need_value,
+                hook=_hook,
+            )
+            return hit, True
         if foreign:
-            return await self.recompute_async(key, fn, runtime), False
+            return await self.recompute_async(key, fn, runtime, _hook=_hook), False
         if existing is not None:
             try:
                 green = await self.try_mark_green_async(key, existing, runtime.snapshot)
@@ -1250,6 +1405,13 @@ class Evaluator:
                 self._commit_green(key, existing, runtime.snapshot.revision)
                 self._store.trace_event("cache_green", key)
                 if is_memoized or not need_value:
+                    self._emit_memory_hit_hook(
+                        key,
+                        runtime.snapshot.revision,
+                        existing,
+                        need_value=need_value,
+                        hook=_hook,
+                    )
                     return existing, True
 
         thread = threading.get_ident()
@@ -1272,6 +1434,13 @@ class Evaluator:
 
         if finished is not None:
             self._store.trace_event("cache_hit", key)
+            self._emit_memory_hit_hook(
+                key,
+                runtime.snapshot.revision,
+                finished,
+                need_value=need_value,
+                hook=_hook,
+            )
             return finished, True
         if waiter_future is not None:
             if waits is None:
@@ -1307,20 +1476,35 @@ class Evaluator:
             elif self._from_another_run(result, runtime):
                 return await self._run_instead_of_waiting_async(key, fn, runtime), False
             else:
+                self._emit_memory_hit_hook(
+                    key,
+                    runtime.snapshot.revision,
+                    result,
+                    need_value=need_value,
+                    hook=_hook,
+                )
                 return result, True
             return await self.compute_or_get_memo_async(
-                key, fn, runtime, need_value=need_value
+                key, fn, runtime, need_value=need_value, _hook=_hook
             )
 
         redirect: QueryKey | None = None
+        hook = (
+            _hook
+            if _hook is not None
+            else self._begin_hook_session(key, runtime.snapshot.revision)
+        )
         try:
             hydrated: MemoEntry | None = None
             if self._disk is not None and existing is None and is_memoized:
                 hydrated = await self._try_hydrate_from_disk_async(key, runtime)
             if hydrated is not None:
                 self._release_in_flight(in_flight_key, slot, result=hydrated)
+                self._finish_hook_session(hook, from_cache="disk", error=hydrated.error)
                 return hydrated, True
-            result = await self.recompute_async(key, fn, runtime, routed=_routed)
+            result = await self.recompute_async(
+                key, fn, runtime, routed=_routed, _hook=hook
+            )
         except _EnterThroughHead as exc:
             self._release_in_flight(in_flight_key, slot, exc=exc)
             if exc.member != key:
@@ -1330,11 +1514,17 @@ class Evaluator:
             self._release_in_flight(
                 in_flight_key, slot, exc=exc, failed=self._failed_run(runtime, exc)
             )
+            self._finish_hook_session(
+                hook,
+                from_cache="none",
+                error=exc,
+                cancelled=isinstance(exc, QueryCancelled),
+            )
             raise
         if redirect is not None:
             await self._enter_cycle_through_head_async(redirect, runtime)
             return await self.compute_or_get_memo_async(
-                key, fn, runtime, need_value=need_value, _routed=True
+                key, fn, runtime, need_value=need_value, _routed=True, _hook=hook
             )
         if result.cycle_heads is not None:
             self._release_in_flight(
@@ -2712,7 +2902,13 @@ class Evaluator:
         *,
         routed: bool = True,
         reuse_cycle: bool = True,
+        _hook: HookSession | None = None,
     ) -> MemoEntry:
+        hook = (
+            _hook
+            if _hook is not None
+            else self._begin_hook_session(key, runtime.snapshot.revision)
+        )
         frame = RuntimeFrame(
             key=key,
             runtime=runtime,
@@ -2765,7 +2961,20 @@ class Evaluator:
                         self._retract_effects(runtime, runtime.stack, frame.effects)
                     self._inherit_failed_deps(runtime.stack, frame, cancelled or exc)
                     if cancelled is not None:
+                        self._finish_hook_session(
+                            hook,
+                            from_cache="none",
+                            error=cancelled,
+                            cancelled=True,
+                        )
                         raise cancelled from exc
+                    if not isinstance(exc, _EnterThroughHead):
+                        self._finish_hook_session(
+                            hook,
+                            from_cache="none",
+                            error=exc,
+                            cancelled=isinstance(exc, QueryCancelled),
+                        )
                     runtime.failed_run = (exc, frame)
                     raise
 
@@ -2781,6 +2990,12 @@ class Evaluator:
                     if isinstance(exc, UnencodableValueError):
                         self._discard_provisional(runtime, key)
                         self._inherit_failed_deps(runtime.stack, frame, exc)
+                    self._finish_hook_session(
+                        hook,
+                        from_cache="none",
+                        error=exc,
+                        iterations=iterations,
+                    )
                     raise
                 if again:
                     iterations += 1
@@ -2796,10 +3011,19 @@ class Evaluator:
             if runtime.stack and runtime.stack[-1] is frame:
                 runtime.stack.pop()
             self._abandon_reused_cycle(key, frame, runtime, runtime.stack)
-            return self.recompute(key, fn, runtime, routed=routed, reuse_cycle=False)
-        return self._finish_recompute(
+            return self.recompute(
+                key, fn, runtime, routed=routed, reuse_cycle=False, _hook=hook
+            )
+        entry = self._finish_recompute(
             key, frame, runtime, result, error, start, value_hash
         )
+        self._finish_hook_session(
+            hook,
+            from_cache="none",
+            error=entry.error,
+            iterations=iterations if frame.is_cycle_root else None,
+        )
+        return entry
 
     async def recompute_async(
         self,
@@ -2809,7 +3033,13 @@ class Evaluator:
         *,
         routed: bool = True,
         reuse_cycle: bool = True,
+        _hook: HookSession | None = None,
     ) -> MemoEntry:
+        hook = (
+            _hook
+            if _hook is not None
+            else self._begin_hook_session(key, runtime.snapshot.revision)
+        )
         frame = RuntimeFrame(
             key=key,
             is_async_body=True,
@@ -2873,7 +3103,20 @@ class Evaluator:
                             runtime.stack, frame, cancelled or exc
                         )
                         if cancelled is not None:
+                            self._finish_hook_session(
+                                hook,
+                                from_cache="none",
+                                error=cancelled,
+                                cancelled=True,
+                            )
                             raise cancelled from exc
+                        if not isinstance(exc, _EnterThroughHead):
+                            self._finish_hook_session(
+                                hook,
+                                from_cache="none",
+                                error=exc,
+                                cancelled=isinstance(exc, QueryCancelled),
+                            )
                         runtime.failed_run = (exc, frame)
                         raise
 
@@ -2890,9 +3133,16 @@ class Evaluator:
                             error,
                             iterations,
                         )
-                    except UnencodableValueError as exc:
-                        self._discard_provisional(new_runtime, key)
-                        self._inherit_failed_deps(runtime.stack, frame, exc)
+                    except (CycleError, UnencodableValueError) as exc:
+                        if isinstance(exc, UnencodableValueError):
+                            self._discard_provisional(new_runtime, key)
+                            self._inherit_failed_deps(runtime.stack, frame, exc)
+                        self._finish_hook_session(
+                            hook,
+                            from_cache="none",
+                            error=exc,
+                            iterations=iterations,
+                        )
                         raise
                     if again:
                         iterations += 1
@@ -2906,11 +3156,18 @@ class Evaluator:
             if restart:
                 self._abandon_reused_cycle(key, frame, new_runtime, runtime.stack)
                 return await self.recompute_async(
-                    key, fn, runtime, routed=routed, reuse_cycle=False
+                    key, fn, runtime, routed=routed, reuse_cycle=False, _hook=hook
                 )
-            return self._finish_recompute(
+            entry = self._finish_recompute(
                 key, frame, new_runtime, result, error, start, value_hash
             )
+            self._finish_hook_session(
+                hook,
+                from_cache="none",
+                error=entry.error,
+                iterations=iterations if frame.is_cycle_root else None,
+            )
+            return entry
         finally:
             self._runtime_var.reset(token)
             frame.runtime = None  # break the frame <-> runtime reference cycle

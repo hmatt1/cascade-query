@@ -423,6 +423,28 @@ Set `stats=True` or use `engine.enable_stats()` to track execution timing.
 *   **`engine.traces()`**: Returns a list of `TraceEvent` objects detailing internal operations (like recomputes, backdates).
 *   **`engine.clear_traces()`**: Clears the internal trace buffer.
 
+### Observational Lifecycle Hooks
+Use `engine.hooks(...)` (or per-query `on_start` / `on_success` / `on_failure` / `on_complete` kwargs on `@engine.query`) for real-time progress reporting, logging, and profiling without mixing side effects into query bodies or polluting `Accumulator` effects:
+
+```python
+from cascade import Engine, QueryEvent
+
+engine = Engine()
+
+with engine.hooks(
+    on_start=lambda e: print(f"start {e.query_name}{e.args}"),
+    on_complete=lambda e: print(
+        f"done  {e.query_name} ({e.from_cache}, {(e.duration_ns or 0) / 1e6:.2f}ms)"
+    ),
+):
+    result = my_query("pkg_a")
+```
+
+*   **`QueryEvent`**: Frozen metadata dataclass with `query_name`, `args`, `kwargs`, `revision`, `from_cache` (`"none"`, `"memory"`, or `"disk"`), `duration_ns`, `error`, `cancelled`, and `iterations` (total iteration count on `fixed_point=` completion, `None` otherwise).
+*   **Cache hits:** Memory cache hits are skipped by default (`include_cache_hits=False`) to keep hot hits zero-overhead; disk cache hydrations fire with `from_cache="disk"`. Pass `include_cache_hits=True` to observe memory hits as well.
+*   **Scoped or long-lived:** `engine.hooks(...)` returns a `HookHandle` supporting both `with engine.hooks(...):` and manual `handle.remove()`. Hooks are engine-wide and work across sync calls, `async def`, `compute_many`, and `submit`.
+*   **Safety & isolation:** Hooks are strictly observational—they never hold internal engine locks, never expose cached result objects, cannot call queries re-entrantly (`RuntimeError`), and exceptions raised inside hooks emit a `RuntimeWarning` without aborting the query.
+
 ---
 
 ## 7. Incremental Collections & Native Map/Reduce
@@ -548,6 +570,7 @@ One engine at a time may change a named collection. The first change takes a loc
 | `concurrent_background_work.py` | Dedup under concurrency + cancellation after input changes |
 | `compute_many_with_accumulators.py` | `compute_many(..., effects=...)` accumulator collection |
 | `disk_cache_and_inspection.py` | Reusing results across engine sessions via `cache_dir`, plus graph summaries and pruning |
+| `lifecycle_hooks.py` | Real-time `engine.hooks(...)` progress/timing for recomputes, cache hits, and failures |
 | `gil_parallel_speedup.py` | Threaded CPU benchmark: GIL vs free-threaded |
 
 ### Development & Tests

@@ -29,6 +29,13 @@ from ._errors import (
     UnencodableValueError,
 )
 from ._evaluator import Evaluator
+from ._hooks import (
+    HookCallback,
+    HookHandle,
+    HookRegistry,
+    QueryEvent,
+    _validate_hook_args,
+)
 from ._incremental import IncrementalRuntime
 from ._runtime import RuntimeState
 from ._scheduler import WorkStealingExecutor
@@ -60,9 +67,11 @@ __all__ = [
     "CycleError",
     "Engine",
     "EventLoopBlockedError",
+    "HookHandle",
     "MutatedValueError",
     "PersistentCacheError",
     "QueryCancelled",
+    "QueryEvent",
     "Snapshot",
     "SnapshotExpiredError",
     "StaleHandleError",
@@ -707,8 +716,12 @@ class Engine:
             cache_version=cache_version,
             check_mutations=check_mutations,
         )
+        self._hooks = HookRegistry()
         self._evaluator = Evaluator(
-            self._store, disk=self._disk, get_executor=self._ensure_submit_executor
+            self._store,
+            disk=self._disk,
+            get_executor=self._ensure_submit_executor,
+            hooks=self._hooks,
         )
         self._incremental_rt = IncrementalRuntime(self)
         self._evaluator.in_pipeline = self._incremental_rt.holds_lock
@@ -817,6 +830,11 @@ class Engine:
         incremental_per_element: bool | None = None,
         max_iterations: int | None = None,
         version: str | int | None = None,
+        on_start: HookCallback | None = None,
+        on_success: HookCallback | None = None,
+        on_failure: HookCallback | None = None,
+        on_complete: HookCallback | None = None,
+        include_cache_hits: bool = False,
     ) -> Any:
         """Register a query. Use as ``@engine.query`` or ``@engine.query(...)``.
 
@@ -849,6 +867,9 @@ class Engine:
         """
         _check_version("version", version)
         _check_per_element(incremental_per_element)
+        _validate_hook_args(
+            on_start, on_success, on_failure, on_complete, include_cache_hits
+        )
         per_element = incremental_per_element
         if max_iterations is not None:
             if fixed_point is _UNSET:
@@ -894,6 +915,14 @@ class Engine:
                 version=version,
             )
             self._arg_specs[("query", query_id)] = spec
+            self._hooks.set_query_hooks(
+                query_id,
+                on_start=on_start,
+                on_success=on_success,
+                on_failure=on_failure,
+                on_complete=on_complete,
+                include_cache_hits=include_cache_hits,
+            )
             handle = _QueryHandle(self, registered, query_id, spec)
             self._store.track_handle("query", query_id, registered, handle)
             return handle
@@ -901,6 +930,28 @@ class Engine:
         if fn is not None:
             return decorator(fn)
         return decorator
+
+    def hooks(
+        self,
+        *,
+        on_start: HookCallback | None = None,
+        on_success: HookCallback | None = None,
+        on_failure: HookCallback | None = None,
+        on_complete: HookCallback | None = None,
+        include_cache_hits: bool = False,
+    ) -> HookHandle:
+        """Register observational lifecycle hooks on this engine.
+
+        Returns a :class:`HookHandle` supporting ``with engine.hooks(...):``
+        and :meth:`HookHandle.remove`.
+        """
+        return self._hooks.add(
+            on_start=on_start,
+            on_success=on_success,
+            on_failure=on_failure,
+            on_complete=on_complete,
+            include_cache_hits=include_cache_hits,
+        )
 
     def accumulator(self, name: str) -> Accumulator:
         return Accumulator(self, name=name)
