@@ -4,6 +4,43 @@ Releases before 0.4.0 were published from every push to `main` without
 notes; `docs/guarantees.md` records the defects fixed in them (D1–D37).
 Defects fixed since are listed under their release (D38 on).
 
+## 0.5.0
+
+### Added
+
+- **Observational lifecycle hooks (`engine.hooks(...)` and per-query hooks):**
+  Attach `on_start`, `on_success`, `on_failure`, and `on_complete` callbacks
+  receiving a frozen, metadata-only `QueryEvent` (`query_name`, `args`,
+  `kwargs`, `revision`, `from_cache`, `duration_ns`, `error`, `cancelled`,
+  `iterations`). Supports scoped `with engine.hooks(...):` and manual
+  `handle.remove()`, runs outside internal engine locks, isolates hook
+  exceptions as `RuntimeWarning`, and never affects cached values, early
+  cutoff, or `Accumulator` effects (G27).
+- **Incremental `flatmap` (nested `for` comprehensions):** Multi-generator
+  comprehensions (`[elt for group in groups.values() for item in group if ...]`)
+  over `CascadeList`, `CascadeSet`, and `CascadeDict` are rewritten into
+  incremental `"flatmap"` pipelines using composite `(outer_uid, inner_idx)`
+  UIDs across all supported reducers (`list`, `set`, `dict`, `sum`, `len`,
+  `min`, `max`, `sorted`, `any`, `all`, `.join`, `reversed`).
+- **Incremental `cascade.groupby`:** Added `groupby(iterable, key, *, value=None, reduce=tuple)`,
+  which works as a standalone pure-Python helper everywhere and is rewritten
+  into an incremental pipeline inside `@engine.query` (composing with single-`for`
+  and `flatmap` comprehensions) for `tuple`, `list`, `set`, `frozenset`, `len`,
+  `sum`, `min`, `max`, `any`, and `all`.
+
+### Changed
+
+- **Frozen dataclass elements stay incremental in rewritten pipelines:**
+  `_frozen()` now recognizes `@dataclass(frozen=True)` instances (when `eq=True`,
+  there are no extra undeclared `__dict__` attributes, and all field values are
+  recursively immutable), keeping queries returning frozen dataclass records
+  incremental per diff.
+
+### Fixed
+
+- **Deterministic hashing of `frozenset`/`set`/`tuple` code constants across
+  `PYTHONHASHSEED`.**
+
 ## 0.4.5
 
 ### Changed
