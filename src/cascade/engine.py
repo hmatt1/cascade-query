@@ -565,11 +565,20 @@ class _StaleQueryHandle(_QueryHandle):
 
 
 class Accumulator:
+    """Side-effect collector whose pushed items are replayed on cache hits.
+
+    Create an accumulator via :meth:`Engine.accumulator`, call :meth:`push`
+    inside a query body, and pass ``effects={}`` to a query call to receive
+    all items pushed by the query and its transitive dependencies in a
+    deterministic order.
+    """
+
     def __init__(self, engine: Engine, name: str) -> None:
         self._engine = engine
         self.name = name
 
     def push(self, item: Any) -> None:
+        """Record ``item`` as a side effect of the currently executing query."""
         self._engine._push_effect(self.name, item)
 
     def __repr__(self) -> str:
@@ -753,6 +762,7 @@ class Engine:
 
     @property
     def revision(self) -> int:
+        """The current monotonically increasing input revision number."""
         return self._store.revision
 
     def snapshot(self) -> Snapshot:
@@ -767,6 +777,7 @@ class Engine:
 
     @property
     def cache_dir(self) -> str | None:
+        """Path to the persistent disk cache directory, or ``None`` if in-memory only."""
         return None if self._disk is None else self._disk.path
 
     def clear_disk_cache(self) -> None:
@@ -785,6 +796,12 @@ class Engine:
         self._disk.clear()
 
     def transaction(self) -> EngineTransaction:
+        """Return a context manager that batches input and collection mutations.
+
+        All updates inside the ``with engine.transaction():`` block commit
+        atomically as a single revision on exit, or roll back if an exception
+        is raised.
+        """
         return EngineTransaction(self)
 
     def _active_transaction(self) -> EngineTransaction | None:
@@ -954,6 +971,7 @@ class Engine:
         )
 
     def accumulator(self, name: str) -> Accumulator:
+        """Create a named :class:`Accumulator` for collecting replayable side effects."""
         return Accumulator(self, name=name)
 
     @staticmethod
@@ -1357,9 +1375,11 @@ class Engine:
                     effects.setdefault(name, []).extend(items)
 
     def traces(self) -> list[TraceEvent]:
+        """Return all recorded :class:`TraceEvent` entries when tracing is enabled."""
         return self._store.traces()
 
     def clear_traces(self) -> None:
+        """Discard all recorded trace events."""
         self._store.clear_traces()
 
     def inspect_graph(self, *, condense: bool = False) -> dict[str, Any]:
@@ -1407,6 +1427,7 @@ class Engine:
         return self._store.subgraph(keyed, direction=direction, condense=condense)
 
     def enable_stats(self, enabled: bool = True) -> None:
+        """Enable or disable per-query execution statistics collection."""
         self._store.set_stats_enabled(enabled)
 
     def check_mutations(self) -> None:
@@ -1424,9 +1445,11 @@ class Engine:
             raise self._store.mutation_error(found)
 
     def stats_summary(self) -> dict[str, Any]:
+        """Return aggregated execution counters (hits, misses, recomputations, etc.)."""
         return self._store.stats_summary()
 
     def reset_stats(self) -> None:
+        """Reset all collected execution statistics back to zero."""
         self._store.reset_stats()
 
     @property
@@ -1444,6 +1467,14 @@ class Engine:
         *,
         vacuum_disk: bool = False,
     ) -> None:
+        """Evict cached memos unreachable from ``roots``.
+
+        Args:
+            roots: Query keys (``(kind, id, args)``) whose transitive
+                dependencies should be retained.
+            vacuum_disk: When ``True`` and a persistent cache is configured,
+                also delete unreachable entries from the on-disk cache.
+        """
         root_list = [self._key_root(root) for root in roots]
         self._store.prune(root_list)
         if vacuum_disk and self._disk is not None:

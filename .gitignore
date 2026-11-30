@@ -25,3 +25,11 @@ states/
 .coverage.*
 coverage.json
 /cascade-feature.zip
+
+# Generated documentation output
+/docs/_build/
+/docs/auto_examples/
+/docs/api/generated/
+/docs/sg_execution_times.rst
+my_cascade_cache/
+my_cascade_cache_perf/

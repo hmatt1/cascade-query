@@ -14,6 +14,16 @@ disk = [
     "libmdbx",
     "msgpack",
 ]
+docs = [
+    "furo",
+    "myst-parser",
+    "sphinx>=8.0",
+    "sphinx-autodoc-typehints",
+    "sphinx-copybutton",
+    "sphinx-design",
+    "sphinx-gallery",
+    "sphinxcontrib-mermaid",
+]
 dev = [
     "hypothesis",
     "libmdbx",
