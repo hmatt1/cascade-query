@@ -1198,7 +1198,13 @@ generator, nested comprehensions and their filters, set and dict
 comprehensions, beside a comprehension that is still rewritten; pipelines
 nested in two-`for` comprehensions, in a `:=` comprehension, in a generator
 left as written and in a rewritten comprehension, with a same-named variable
-in the query; each compared with plain evaluation after eight changes).
+in the query; each compared with plain evaluation after eight changes),
+`test_flatmap.py` (nested `for` flatmap comprehensions across all reducers,
+3-level nesting, outer/inner `reversed`, lazy error recovery, safety guards,
+and Hypothesis differential checks against plain Python), and
+`test_groupby.py` (`cascade.groupby` across all builtin reducers, `flatmap`
+composition, equal-across-types keys, `NaN` keys, `reversed`, disk persistence,
+concurrency, and Hypothesis differential checks against plain Python).
 
 ### G23. Incrementality
 

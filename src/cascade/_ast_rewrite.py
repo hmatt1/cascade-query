@@ -102,10 +102,17 @@ def _rewrite(
     fdef = tree.body[0]
     if not isinstance(fdef, ast.FunctionDef) or fdef.name != fn.__name__:
         return None
-    if _shadows_relevant_names(fdef):
+    bound = _bound_names(fdef)
+    if bound & _RELEVANT:
         return None
+    gb_names, gb_mods = _groupby_bindings(fn, bound)
 
-    rewriter = _Rewriter(fn.__qualname__ if site is None else site, _local_names(fdef))
+    rewriter = _Rewriter(
+        fn.__qualname__ if site is None else site,
+        _local_names(fdef),
+        groupby_names=gb_names,
+        groupby_mods=gb_mods,
+    )
     fdef.body = rewriter.rewrite_block(fdef.body)
     if rewriter.count == 0:
         return None
@@ -115,7 +122,32 @@ def _rewrite(
     return _compile(fn, fdef, rt)
 
 
-def _shadows_relevant_names(fdef: ast.FunctionDef) -> bool:
+def _groupby_bindings(
+    fn: Callable[..., Any], bound_locally: set[str]
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Names in ``fn``'s scope that resolve to ``cascade.groupby`` (direct or module attr)."""
+    from ._incremental import groupby as _cascade_groupby
+
+    direct: set[str] = set()
+    mods: set[str] = set()
+    scope: dict[str, Any] = dict(fn.__globals__)
+    if fn.__closure__:
+        for name, cell in zip(fn.__code__.co_freevars, fn.__closure__):
+            try:
+                scope[name] = cell.cell_contents
+            except ValueError:  # pragma: no cover - empty cell
+                pass
+    for name, val in scope.items():
+        if name in bound_locally:
+            continue
+        if val is _cascade_groupby:
+            direct.add(name)
+        elif getattr(val, "groupby", None) is _cascade_groupby:
+            mods.add(name)
+    return frozenset(direct), frozenset(mods)
+
+
+def _bound_names(fdef: ast.FunctionDef) -> set[str]:
     bound: set[str] = {a.arg for a in ast.walk(fdef) if isinstance(a, ast.arg)}
     for node in ast.walk(fdef):
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -126,7 +158,11 @@ def _shadows_relevant_names(fdef: ast.FunctionDef) -> bool:
             bound.add((node.asname or node.name).split(".")[0])
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             bound.update(node.names)
-    return bool(bound & _RELEVANT)
+    return bound
+
+
+def _shadows_relevant_names(fdef: ast.FunctionDef) -> bool:
+    return bool(_bound_names(fdef) & _RELEVANT)
 
 
 def _strip_annotations(fdef: ast.FunctionDef) -> None:
@@ -141,10 +177,19 @@ def _strip_annotations(fdef: ast.FunctionDef) -> None:
 
 
 class _Rewriter(ast.NodeTransformer):
-    def __init__(self, qualname: str, local_names: frozenset[str]) -> None:
+    def __init__(
+        self,
+        qualname: str,
+        local_names: frozenset[str],
+        *,
+        groupby_names: frozenset[str] = frozenset(),
+        groupby_mods: frozenset[str] = frozenset(),
+    ) -> None:
         self.qualname = qualname
         # Names the query assigns: a value it may return.
         self.local_names = local_names
+        self.groupby_names = groupby_names
+        self.groupby_mods = groupby_mods
         self.count = 0
         self._n = 0
         self._pending: list[list[ast.stmt]] = []
@@ -340,6 +385,29 @@ class _Rewriter(ast.NodeTransformer):
                     return True
         return False
 
+    def _match_groupby(
+        self, node: ast.Call
+    ) -> tuple[str, ast.expr, list[ast.keyword]] | None:
+        if any(isinstance(a, ast.Starred) for a in node.args):
+            return None
+        if any(kw.arg is None for kw in node.keywords):
+            return None
+        if len(node.args) not in (1, 2):
+            return None
+        extra: list[ast.keyword] = []
+        seen: set[str] = set()
+        if len(node.args) == 2:
+            extra.append(ast.keyword(arg="key", value=node.args[1]))
+            seen.add("key")
+        for kw in node.keywords:
+            if kw.arg not in ("key", "value", "reduce") or kw.arg in seen:
+                return None
+            seen.add(kw.arg)
+            extra.append(ast.keyword(arg=kw.arg, value=kw.value))
+        if "key" not in seen:
+            return None
+        return "groupby", node.args[0], extra
+
     def _match_terminal(
         self, node: ast.Call
     ) -> tuple[str, ast.expr, list[ast.keyword]] | None:
@@ -353,9 +421,18 @@ class _Rewriter(ast.NodeTransformer):
             and not node.keywords
         ):
             return "join", node.args[0], [ast.keyword(arg="sep", value=func.value)]
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "groupby"
+            and isinstance(func.value, ast.Name)
+            and func.value.id in self.groupby_mods
+        ):
+            return self._match_groupby(node)
         if not isinstance(func, ast.Name):
             return None
         name = func.id
+        if name in self.groupby_names:
+            return self._match_groupby(node)
         if name == "sorted":
             if len(node.args) != 1:
                 return None

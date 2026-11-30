@@ -8,7 +8,7 @@ into incremental pipelines that consume only those diffs. Appending one item
 to a list of a million reruns your mapping function once, for that item.
 """
 
-from cascade import CascadeDict, CascadeList, Engine
+from cascade import CascadeDict, CascadeList, Engine, groupby
 
 engine = Engine()
 
@@ -83,7 +83,21 @@ def example_walkthrough():
     pkg_tags["cli"] = ("public", "interactive")
     print(f"  after adding cli: {public_tags()}")
 
-    print("Step 7: The pipelines are visible on the graph")
+    print("Step 7: Incremental groupby over flatmap")
+
+    @engine.query
+    def packages_by_tag() -> dict[str, tuple[str, ...]]:
+        return groupby(
+            ((pkg, tag) for pkg, tags in pkg_tags.items() for tag in tags),
+            key=lambda pair: pair[1],
+            value=lambda pair: pair[0],
+        )
+
+    print(f"  grouped: {packages_by_tag()}")
+    pkg_tags["util"] = ("public",)
+    print(f"  after updating util: {packages_by_tag()}")
+
+    print("Step 8: The pipelines are visible on the graph")
     for pipe in engine.inspect_pipelines():
         stages = " -> ".join(pipe["stages"]) or "(none)"
         print(

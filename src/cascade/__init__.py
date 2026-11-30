@@ -1,5 +1,6 @@
 from ._collections import CascadeDict, CascadeList, CascadeSet
 from ._graph_export import condense_graph, export_dot, export_mermaid
+from ._incremental import groupby
 from ._state import QueryKey
 from ._types import register_type
 from .engine import (
@@ -45,5 +46,6 @@ __all__ = [
     "condense_graph",
     "export_dot",
     "export_mermaid",
+    "groupby",
     "register_type",
 ]

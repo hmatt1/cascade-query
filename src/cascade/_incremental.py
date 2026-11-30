@@ -594,6 +594,195 @@ class _JoinReducer(_ValueReducer):
         return ctx.args["sep"].join(self._values(ctx))
 
 
+_GROUPBY_REDUCERS: dict[Any, str] = {
+    tuple: "tuple",
+    list: "list",
+    set: "set",
+    frozenset: "frozenset",
+    len: "len",
+    sum: "sum",
+    min: "min",
+    max: "max",
+    any: "any",
+    all: "all",
+}
+_GROUPBY_VALUE_KINDS = frozenset({"tuple", "list", "set", "frozenset", "min", "max"})
+
+
+def groupby(
+    iterable: Any,
+    key: Callable[[Any], Any],
+    *,
+    value: Callable[[Any], Any] | None = None,
+    reduce: Callable[..., Any] = tuple,
+) -> dict[Any, Any]:
+    """Group items of ``iterable`` by ``key(item)`` and reduce each group.
+
+    Returns a ``dict`` mapping each group key (in order of first appearance)
+    to ``reduce(group_values)``. By default ``reduce=tuple``, returning
+    immutable tuples ``dict[K, tuple[V, ...]]``.
+
+    Inside an ``@engine.query`` over a Cascade collection (including nested
+    ``for`` flatmap comprehensions), Cascade rewrites ``groupby`` into an
+    incremental pipeline when ``reduce`` is one of ``tuple``, ``list``,
+    ``set``, ``frozenset``, ``len``, ``sum``, ``min``, ``max``, ``any``,
+    or ``all``.
+    """
+    if not callable(key):
+        raise TypeError("groupby() key must be callable")
+    if value is not None and not callable(value):
+        raise TypeError("groupby() value must be callable or None")
+    if not callable(reduce):
+        raise TypeError("groupby() reduce must be callable")
+    buckets: dict[Any, list[Any]] = {}
+    for item in iterable:
+        k = key(item)
+        v = item if value is None else value(item)
+        bucket = buckets.get(k)
+        if bucket is None:
+            buckets[k] = [v]
+        else:
+            bucket.append(v)
+    return {k: reduce(vs) for k, vs in buckets.items()}
+
+
+def _make_group_bucket(reduce_kind: str, reverse: bool) -> _Reducer:
+    if reduce_kind in ("tuple", "list"):
+        return _ListReducer()
+    if reduce_kind in ("set", "frozenset"):
+        return _SetReducer()
+    if reduce_kind == "len":
+        return _LenReducer()
+    if reduce_kind == "sum":
+        return _SumReducer()
+    if reduce_kind in ("min", "max"):
+        return _MinMaxReducer(reduce_kind, reverse)
+    return _AnyAllReducer(reduce_kind)
+
+
+class _GroupByReducer(_Reducer):
+    """Incremental hash-based groupby delegating each bucket to an exact reducer."""
+
+    def __init__(self, args: dict[str, Any], reverse: bool) -> None:
+        self.key_fn: Callable[[Any], Any] = args["key"]
+        self.value_fn: Callable[[Any], Any] | None = args.get("value")
+        self.reduce_fn: Callable[..., Any] = args.get("reduce", tuple)
+        self.reduce_kind: str = _GROUPBY_REDUCERS[self.reduce_fn]
+        self.reverse = reverse
+        self.uid_to_key: dict[Any, Any] = {}
+        self.groups: dict[Any, _Reducer] = {}
+        self.counts: dict[Any, int] = {}
+        self.in_order: bool = not reverse
+        self.has_nan_key: bool = False
+        self.unfrozen_value: bool = False
+        self._watch_values: bool = self.reduce_kind in _GROUPBY_VALUE_KINDS
+
+    def add(self, uid: Any, value: Any, appended: bool) -> None:
+        k = self.key_fn(value)
+        v = value if self.value_fn is None else self.value_fn(value)
+        # Validate hashability before mutating state; NaN keys never match
+        # themselves in a Python dict, so fall back to plain groupby.
+        hash(k)
+        if isinstance(k, (float, complex)) and k != k:
+            self.has_nan_key = True
+            return
+        if self._watch_values and not self.unfrozen_value and not _frozen(v):
+            self.unfrozen_value = True
+        bucket = self.groups.get(k)
+        created = bucket is None
+        if created:
+            bucket = _make_group_bucket(self.reduce_kind, self.reverse)
+        bucket.add(uid, v, appended and not self.reverse)
+        if created:
+            self.groups[k] = bucket
+            self.counts[k] = 1
+        else:
+            self.counts[k] += 1
+        self.uid_to_key[uid] = k
+        if not appended:
+            self.in_order = False
+
+    def discard(self, uid: Any) -> None:
+        k = self.uid_to_key.pop(uid, None)
+        if k is None:
+            return
+        self.groups[k].discard(uid)
+        remaining = self.counts[k] - 1
+        if remaining <= 0:
+            del self.groups[k]
+            del self.counts[k]
+        else:
+            self.counts[k] = remaining
+        self.in_order = False
+
+    def replace(self, uid: Any, value: Any) -> None:
+        new_k = self.key_fn(value)
+        new_v = value if self.value_fn is None else self.value_fn(value)
+        hash(new_k)
+        if isinstance(new_k, (float, complex)) and new_k != new_k:
+            self.discard(uid)
+            self.has_nan_key = True
+            return
+        if self._watch_values and not self.unfrozen_value and not _frozen(new_v):
+            self.unfrozen_value = True
+        old_k = self.uid_to_key.get(uid)
+        if old_k is not None and old_k == new_k and type(old_k) is type(new_k):
+            self.groups[old_k].replace(uid, new_v)
+            self.uid_to_key[uid] = new_k
+            return
+        if old_k is not None:
+            self.discard(uid)
+        bucket = self.groups.get(new_k)
+        created = bucket is None
+        if created:
+            bucket = _make_group_bucket(self.reduce_kind, self.reverse)
+        bucket.add(uid, new_v, False)
+        if created:
+            self.groups[new_k] = bucket
+            self.counts[new_k] = 1
+        else:
+            self.counts[new_k] += 1
+        self.uid_to_key[uid] = new_k
+        self.in_order = False
+
+    def _wrap(self, res: Any) -> Any:
+        if self.reduce_kind == "tuple":
+            return tuple(res)
+        if self.reduce_kind == "frozenset":
+            return frozenset(res)
+        return res
+
+    def result(self, ctx: _FinalizeCtx) -> dict[Any, Any]:
+        if self.in_order and not ctx.reverse:
+            return {
+                k: self._wrap(bucket.result(ctx)) for k, bucket in self.groups.items()
+            }
+        # Out-of-order or reversed: walk iteration_order() once (O(N)) to
+        # recover exact first-seen group key objects and per-group uid order.
+        order = ctx.iteration_order()
+        ordered_keys: dict[Any, list[Any]] = {}
+        uid_to_key = self.uid_to_key
+        for uid in order:
+            if uid not in uid_to_key:
+                continue
+            k = uid_to_key[uid]
+            uids = ordered_keys.get(k)
+            if uids is None:
+                ordered_keys[k] = [uid]
+            else:
+                uids.append(uid)
+        out: dict[Any, Any] = {}
+        for k, uids in ordered_keys.items():
+            sub_ctx = _FinalizeCtx(
+                order=lambda u=uids: u,
+                reverse=False,
+                args=ctx.args,
+                positions=ctx.positions,
+            )
+            out[k] = self._wrap(self.groups[k].result(sub_ctx))
+        return out
+
+
 _REDUCERS: dict[str, Callable[[dict[str, Any], bool], _Reducer]] = {
     "sum": lambda args, reverse: _SumReducer(),
     "len": lambda args, reverse: _LenReducer(),
@@ -608,6 +797,7 @@ _REDUCERS: dict[str, Callable[[dict[str, Any], bool], _Reducer]] = {
     "set": lambda args, reverse: _SetReducer(),
     "dict": lambda args, reverse: _DictReducer(),
     "join": lambda args, reverse: _JoinReducer(),
+    "groupby": lambda args, reverse: _GroupByReducer(args, reverse),
 }
 
 
@@ -862,12 +1052,16 @@ class IncrementalRuntime:
                 fused = _watch_frozen(fused, unfrozen)
         fingerprint = _env_fingerprint(
             [fn for kind, *rest in stages if kind != "reverse" for fn in rest]
-            + ([reducer_args["key"]] if callable(reducer_args.get("key")) else []),
+            + ([reducer_args["key"]] if callable(reducer_args.get("key")) else [])
+            + ([reducer_args["value"]] if callable(reducer_args.get("value")) else []),
             self._engine._stable_hash,
             self,
         )
         if fingerprint is not _VOLATILE and reducer_args.get("sort_reverse"):
             fingerprint += "|descending"
+        if fingerprint is not _VOLATILE and reducer_name == "groupby":
+            rkind = _GROUPBY_REDUCERS[reducer_args.get("reduce", tuple)]
+            fingerprint += f"|groupby:{rkind}"
         state_key = (site, core.input_qualname, view, reducer_name)
         evaluator = self._engine._evaluator
         state = self._states.get(state_key)
@@ -938,7 +1132,7 @@ class IncrementalRuntime:
                     # body may have read the same input or query before the
                     # pipeline did.
                     state.impure = True
-                if unfrozen:
+                if unfrozen or getattr(state.reducer, "unfrozen_value", False):
                     # A stage made a value that can be changed in place (a
                     # list, a dict, a generator, an object), or a NaN. The
                     # result hands it out, and a body that changes it would
@@ -969,7 +1163,9 @@ class IncrementalRuntime:
                         positions=lambda uids: _positions_at(core, head, uids),
                     )
                 answered = False
-                if not state.failed:
+                if not state.failed and not getattr(
+                    state.reducer, "has_nan_key", False
+                ):
                     result = state.reducer.result(ctx)
                     answered = True
             except QueryCancelled:
@@ -1241,6 +1437,15 @@ class IncrementalRuntime:
 
 def _args_supported(reducer_name: str, reducer_args: dict[str, Any]) -> bool:
     """Whether the reducer's keyword arguments are ones the pipeline handles."""
+    if reducer_name == "groupby":
+        key = reducer_args.get("key")
+        if not callable(key):
+            return False
+        value = reducer_args.get("value")
+        if value is not None and not callable(value):
+            return False
+        reduce = reducer_args.get("reduce", tuple)
+        return reduce in _GROUPBY_REDUCERS
     if reducer_name != "sorted":
         return True
     key = reducer_args.get("key")
@@ -1468,6 +1673,13 @@ def _fallback(
         return sorted(it, **kwargs)
     if reducer_name == "join":
         return reducer_args["sep"].join(it)
+    if reducer_name == "groupby":
+        return groupby(
+            it,
+            reducer_args["key"],
+            value=reducer_args.get("value"),
+            reduce=reducer_args.get("reduce", tuple),
+        )
     builtin = {
         "sum": sum,
         "any": any,

@@ -475,7 +475,7 @@ long_doc_count()      # processes only "delta"
 
 ### What gets rewritten
 
-Rewriting covers comprehensions with one or more `for` clauses (`[...]`, `{...}`, `{k: v ...}` — including nested `for` flatmap comprehensions such as `[item for group in groups.values() for item in group if ...]`), `map`, `filter`, `reversed`, and reducers: `sum`, `len`, `min`, `max`, `any`, `all`, `sorted`, `list`, `set`, `dict`, and string-literal `.join`.
+Rewriting covers comprehensions with one or more `for` clauses (`[...]`, `{...}`, `{k: v ...}` — including nested `for` flatmap comprehensions such as `[item for group in groups.values() for item in group if ...]`), `map`, `filter`, `reversed`, and reducers: `sum`, `len`, `min`, `max`, `any`, `all`, `sorted`, `list`, `set`, `dict`, string-literal `.join`, and `cascade.groupby(iterable, key, *, value=None, reduce=tuple)`.
 
 A rewritten expression returns exactly what the same Python returns: the same value, with the same type, the same choice between equal elements, and the same exception when Python raises one. Where an incremental update cannot guarantee that, the reducer does more work instead of returning something else.
 
@@ -486,6 +486,7 @@ A rewritten expression returns exactly what the same Python returns: the same va
 | `min`, `max` | O(log N) | O(1) |
 | `sorted` | O(log N) | O(output) |
 | `list`, `set`, `dict`, `.join` | O(1) | O(output) |
+| `groupby` (`tuple`, `list`, `set`, `frozenset`, `len`, `sum`, `min`, `max`, `any`, `all`) | O(1) (or O(log G_k) for `min`/`max`) | O(groups) or O(output) |
 | `reversed` | O(1) positional flip | inherited |
 
 *   A float `sum` is re-added from the stored values on every run, because float addition rounds and only the builtin's own pass gives the builtin's result. Your mapping function still runs once per changed element.
