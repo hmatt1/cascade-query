@@ -4,6 +4,9 @@ Cascade Query is a Python library for incremental dependency tracking. It caches
 
 [![PyPI version](https://img.shields.io/pypi/v/query-cascade?color=3775A9&label=PyPI)](https://pypi.org/project/query-cascade/)
 [![Python versions](https://img.shields.io/pypi/pyversions/query-cascade?color=5A9)](https://pypi.org/project/query-cascade/)
+[![Documentation](https://img.shields.io/badge/docs-GitHub%20Pages-blue)](https://hmatt1.github.io/cascade-query/index.html)
+
+**Documentation:** [https://hmatt1.github.io/cascade-query/index.html](https://hmatt1.github.io/cascade-query/index.html)
 
 ---
 
