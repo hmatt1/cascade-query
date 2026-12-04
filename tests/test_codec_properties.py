@@ -168,3 +168,48 @@ def test_look_alikes_get_different_encodings_and_digests() -> None:
             continue
         assert canonical.encode(a) != canonical.encode(b), (a, b)
         assert stable_value_digest(a) != stable_value_digest(b), (a, b)
+
+
+def test_codecs_are_deterministic_across_pythonhashseed() -> None:
+    """Both _canonical and _serde produce identical digests across PYTHONHASHSEED."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    import cascade
+
+    script = (
+        "import datetime, decimal, fractions, json, pathlib, uuid\n"
+        "from cascade import _canonical as canonical\n"
+        "from cascade._serde import stable_value_digest\n"
+        "samples = [\n"
+        "    {'b': 1, 'a': 2, 'c': frozenset({'alpha', 'beta', 'gamma', 1, 2.5, (3, 'x')})},\n"
+        "    {'s': {'red', 'green', 'blue'}, 'd': decimal.Decimal('1.230')},\n"
+        "    [fractions.Fraction(3, 7), complex(1.5, -0.0), float('nan'), uuid.UUID(int=42)],\n"
+        "    [pathlib.PurePosixPath('a/b'), datetime.datetime(2026, 1, 2, 3, 4, tzinfo=datetime.timezone.utc)],\n"
+        "]\n"
+        "out = [\n"
+        "    [canonical.encode(v).hex(), canonical.value_digest(v), stable_value_digest(v)]\n"
+        "    for v in samples\n"
+        "]\n"
+        "print(json.dumps(out))\n"
+    )
+    src = str(pathlib.Path(cascade.__file__).resolve().parent.parent)
+    results = []
+    for seed in ("1", "42", "987654321"):
+        env = dict(os.environ)
+        env["PYTHONHASHSEED"] = seed
+        env["PYTHONPATH"] = os.pathsep.join(
+            p for p in (src, env.get("PYTHONPATH", "")) if p
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        results.append(json.loads(proc.stdout))
+    assert results[0] == results[1] == results[2]

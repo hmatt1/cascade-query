@@ -746,3 +746,149 @@ def test_incremental_per_element_must_be_a_bool_and_the_old_name_is_gone():
         Engine(**{"incremental": False})
     with pytest.raises(TypeError, match="incremental"):
         engine.query(**{"incremental": False})
+
+
+def test_groupby_call_shapes_declined_by_rewriter(engine):
+    from cascade import groupby
+
+    xs = CascadeList(engine, [1, 2, 3])
+    pair = (xs, lambda x: x % 2)
+    kw = {"key": lambda x: x % 2}
+
+    @engine.query
+    def starred():
+        return groupby(*pair)
+
+    @engine.query
+    def double_starred():
+        return groupby(xs, **kw)
+
+    @engine.query
+    def wrong_arity():
+        return groupby()  # type: ignore[call-arg]
+
+    @engine.query
+    def dup_key():
+        return groupby(xs, lambda x: x, key=lambda x: x)  # type: ignore[misc]
+
+    @engine.query
+    def unknown_kw():
+        return groupby(xs, key=lambda x: x, bogus=1)  # type: ignore[call-arg]
+
+    @engine.query
+    def missing_key():
+        return groupby(xs, reduce=len)  # type: ignore[call-arg]
+
+    for q in (starred, double_starred, wrong_arity, dup_key, unknown_kw, missing_key):
+        assert not rewritten(q)
+    assert starred() == {1: (1, 3), 0: (2,)}
+    assert double_starred() == {1: (1, 3), 0: (2,)}
+    with pytest.raises(TypeError):
+        wrong_arity()
+    with pytest.raises(TypeError):
+        dup_key()
+    with pytest.raises(TypeError):
+        unknown_kw()
+    with pytest.raises(TypeError):
+        missing_key()
+
+
+def test_nested_flatmap_referencing_kept_outer_loop_var(engine):
+    xs = CascadeList(engine, [(1, 2), (3,)])
+
+    @engine.query
+    def iter_uses_outer():
+        # Outer comprehension stays unrewritten because of walrus (:=);
+        # inner flatmap references outer loop var `offset` in inner `g.iter`.
+        return [
+            [y for row in xs for y in (row + (offset,))]
+            for offset in (10, 20)
+            if (seen := offset) > 0  # noqa: F841
+        ]
+
+    @engine.query
+    def cond_uses_outer():
+        # Inner flatmap references outer loop var `skip` in inner `g.ifs`.
+        return [
+            [y for row in xs for y in row if y != skip]
+            for skip in (1, 2)
+            if (seen := skip) > 0  # noqa: F841
+        ]
+
+    @engine.query
+    def body_uses_outer():
+        # Inner flatmap references outer loop var `offset` in inner `body`.
+        return [
+            [y + offset for row in xs for y in row]
+            for offset in (10, 20)
+            if (seen := offset) > 0  # noqa: F841
+        ]
+
+    @engine.query
+    def independent_inner_flatmap():
+        # Inner flatmap inside a kept comprehension that does NOT reference
+        # the outer loop var -> inner flatmap IS rewritten.
+        return [
+            [y for row in xs for y in row]
+            for offset in (10, 20)
+            if (seen := offset) > 0  # noqa: F841
+        ]
+
+    assert not rewritten(iter_uses_outer)
+    assert not rewritten(cond_uses_outer)
+    assert not rewritten(body_uses_outer)
+    assert rewritten(independent_inner_flatmap)
+    assert iter_uses_outer() == [[1, 2, 10, 3, 10], [1, 2, 20, 3, 20]]
+    assert cond_uses_outer() == [[2, 3], [1, 3]]
+    assert body_uses_outer() == [[11, 12, 13], [21, 22, 23]]
+    assert independent_inner_flatmap() == [[1, 2, 3], [1, 2, 3]]
+
+
+def test_join_generator_inside_comprehension_and_subscript_local_mutator(engine):
+    xs = CascadeList(engine, [(1, 2), (3, 4)])
+
+    # Generator inside "".join(...) is consumed immediately -> stays rewritten
+    @engine.query
+    def joined_rows():
+        return [",".join(str(y) for y in row) for row in xs]
+
+    assert rewritten(joined_rows)
+    assert joined_rows() == ["1,2", "3,4"]
+    xs.append((5,))
+    assert joined_rows() == ["1,2", "3,4", "5"]
+
+    # Generator inside groupby(...) is consumed immediately -> outer stays rewritten
+    from cascade import groupby
+
+    @engine.query
+    def grouped_rows():
+        return [
+            (
+                groupby((y for y in row), key=lambda v: v % 2),
+                groupby((y for y in row), lambda v: v % 2),
+            )
+            for row in xs
+        ]
+
+    assert rewritten(grouped_rows)
+    assert grouped_rows() == [
+        ({1: (1,), 0: (2,)}, {1: (1,), 0: (2,)}),
+        ({1: (3,), 0: (4,)}, {1: (3,), 0: (4,)}),
+        ({1: (5,)}, {1: (5,)}),
+    ]
+    assert any(
+        "grouped_rows" in p["site"] and p["reducer"] == "list"
+        for p in engine.inspect_pipelines()
+    )
+
+    # Mutating a subscripted local variable inside a comprehension declines rewrite
+    @engine.query
+    def mutates_subscript_local():
+        logs: list[list[tuple[int, ...]]] = [[]]
+        out = [logs[0].append(row) or row[0] for row in xs]
+        return out, logs[0]
+
+    assert not rewritten(mutates_subscript_local)
+    out, logged = mutates_subscript_local()
+    assert out == [1, 3, 5]
+    assert logged == [(1, 2), (3, 4), (5,)]

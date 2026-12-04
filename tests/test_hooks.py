@@ -165,8 +165,9 @@ def test_hooks_on_cached_and_uncached_errors() -> None:
     ]
 
 
-def test_hooks_disk_hydration_sync_and_async(tmp_path) -> None:
-    cache_dir = tmp_path / "cache"
+@pytest.mark.parametrize("backend", ("mdbx", "sqlite"))
+def test_hooks_disk_hydration_sync_and_async(tmp_path, backend: str) -> None:
+    cache_dir = tmp_path / f"cache_{backend}"
 
     def build(eng: Engine):
         @eng.input(name="x")
@@ -183,7 +184,7 @@ def test_hooks_disk_hydration_sync_and_async(tmp_path) -> None:
 
         return x, double, async_double
 
-    with Engine(cache_dir=cache_dir, cache_backend="sqlite") as e1:
+    with Engine(cache_dir=cache_dir, cache_backend=backend) as e1:
         _, double1, async_double1 = build(e1)
         assert double1() == 20
 
@@ -193,7 +194,7 @@ def test_hooks_disk_hydration_sync_and_async(tmp_path) -> None:
         assert asyncio.run(run_async1()) == 20
 
     # New engine against same cache_dir: hydrates from disk
-    with Engine(cache_dir=cache_dir, cache_backend="sqlite") as e2:
+    with Engine(cache_dir=cache_dir, cache_backend=backend) as e2:
         _, double2, async_double2 = build(e2)
 
         seen: list[tuple[str, str, str]] = []
@@ -570,8 +571,11 @@ def test_hooks_with_compute_many_and_dedup_wait() -> None:
     assert any(args == (0,) and src == "memory" for args, src in completed)
 
 
-def test_hooks_disk_hydration_of_cached_error_and_disk_miss(tmp_path) -> None:
-    cache_dir = tmp_path / "err_cache"
+@pytest.mark.parametrize("backend", ("mdbx", "sqlite"))
+def test_hooks_disk_hydration_of_cached_error_and_disk_miss(
+    tmp_path, backend: str
+) -> None:
+    cache_dir = tmp_path / f"err_cache_{backend}"
 
     def build(eng: Engine):
         @eng.input(name="x")
@@ -588,7 +592,7 @@ def test_hooks_disk_hydration_of_cached_error_and_disk_miss(tmp_path) -> None:
 
     # Session 1: disk miss falls through to recompute with exactly one start/complete
     miss_events: list[tuple[str, str, type[BaseException] | None]] = []
-    with Engine(cache_dir=cache_dir, cache_backend="sqlite") as e1:
+    with Engine(cache_dir=cache_dir, cache_backend=backend) as e1:
         _, inv1 = build(e1)
         with e1.hooks(
             on_start=lambda e: miss_events.append(
@@ -613,7 +617,7 @@ def test_hooks_disk_hydration_of_cached_error_and_disk_miss(tmp_path) -> None:
 
     # Session 2: hydrates cached ValueError from disk -> on_failure, NOT on_success
     hit_events: list[tuple[str, str, type[BaseException] | None]] = []
-    with Engine(cache_dir=cache_dir, cache_backend="sqlite") as e2:
+    with Engine(cache_dir=cache_dir, cache_backend=backend) as e2:
         _, inv2 = build(e2)
         with e2.hooks(
             on_start=lambda e: hit_events.append(("start", e.from_cache, None)),
@@ -1031,3 +1035,71 @@ def test_hooks_property_pairing_and_non_interference(
     # Strict pairing invariant
     assert counts["start"] == counts["complete"]
     assert counts["success"] + counts["failure"] == counts["complete"]
+
+
+def test_per_query_cache_hit_hook_skips_unhooked_query_memory_hit() -> None:
+    engine = Engine()
+    seen: list[str] = []
+
+    @engine.query(
+        name="hooked_q",
+        on_complete=lambda e: seen.append(f"{e.query_name}:{e.from_cache}"),
+        include_cache_hits=True,
+    )
+    def hooked_q() -> int:
+        return 1
+
+    @engine.query(name="plain_q")
+    def plain_q() -> int:
+        return 2
+
+    assert hooked_q() == 1
+    assert hooked_q() == 1
+    assert plain_q() == 2
+    assert plain_q() == 2  # memory hit while has_cache_hit_hooks is True, no listener
+    assert seen == ["hooked_q:none", "hooked_q:memory"]
+
+
+def test_hooks_async_query_raising_after_cancellation() -> None:
+    """Async query raising a regular exception after its cancel_epoch moved."""
+    engine = Engine()
+
+    @engine.input
+    def x() -> int:
+        return 1
+
+    @engine.query(name="async_fail_after_cancel")
+    async def async_fail_after_cancel() -> int:
+        _ = x()
+        await asyncio.sleep(0)
+        x.set(2)
+        raise ValueError("failed after stale")
+
+    events: list[tuple[str, bool, type[BaseException] | None]] = []
+
+    async def run() -> None:
+        with engine.hooks(
+            on_start=lambda e: events.append(("start", e.cancelled, None)),
+            on_failure=lambda e: events.append(
+                ("failure", e.cancelled, type(e.error) if e.error else None)
+            ),
+            on_complete=lambda e: events.append(
+                ("complete", e.cancelled, type(e.error) if e.error else None)
+            ),
+        ):
+            with pytest.raises(QueryCancelled):
+                await engine._evaluator.query_call_async(  # noqa: SLF001
+                    async_fail_after_cancel.id,
+                    async_fail_after_cancel.raw,
+                    (),
+                    snapshot=None,
+                    cancel_epoch=engine._store.cancel_epoch,  # noqa: SLF001
+                )
+
+    asyncio.run(run())
+    engine.shutdown()
+    assert events == [
+        ("start", False, None),
+        ("failure", True, QueryCancelled),
+        ("complete", True, QueryCancelled),
+    ]

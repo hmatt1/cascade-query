@@ -161,10 +161,6 @@ def _bound_names(fdef: ast.FunctionDef) -> set[str]:
     return bound
 
 
-def _shadows_relevant_names(fdef: ast.FunctionDef) -> bool:
-    return bool(_bound_names(fdef) & _RELEVANT)
-
-
 def _strip_annotations(fdef: ast.FunctionDef) -> None:
     # Annotations would be re-evaluated eagerly by the recompile even if the
     # module used ``from __future__ import annotations``; they are metadata,
@@ -276,7 +272,7 @@ class _Rewriter(ast.NodeTransformer):
         if matched is None:
             return self.generic_visit(node)
         reducer, pipe_expr, extra = matched
-        pipeline = _match_pipeline(pipe_expr)
+        pipeline = _match_pipeline(pipe_expr, self.groupby_names, self.groupby_mods)
         if pipeline is _ABORT or pipeline is None:
             return self.generic_visit(node)
         source, stages = pipeline
@@ -291,14 +287,16 @@ class _Rewriter(ast.NodeTransformer):
     def visit_ListComp(self, node: ast.ListComp) -> ast.AST:
         # A bare comprehension is its own terminal: [f(x) for x in xs]
         # is list-reduce over a map stage.
-        pipeline = _match_pipeline(node)
+        pipeline = _match_pipeline(node, self.groupby_names, self.groupby_mods)
         if pipeline is _ABORT or self._unsafe(pipeline[1]):
             return self._keep(node)
         source, stages = pipeline
         return self._build_run_call(node, "list", source, stages, [])
 
     def visit_SetComp(self, node: ast.SetComp) -> ast.AST:
-        decomposed = _decompose_comp(node, node.elt)
+        decomposed = _decompose_comp(
+            node, node.elt, self.groupby_names, self.groupby_mods
+        )
         if decomposed is _ABORT or self._unsafe(decomposed[1]):
             return self._keep(node)
         source, stages = decomposed
@@ -310,7 +308,7 @@ class _Rewriter(ast.NodeTransformer):
         # read its items, where the comprehension iterates its keys (D36).
         elt = ast.Tuple(elts=[node.key, node.value], ctx=ast.Load())
         ast.copy_location(elt, node.key)
-        decomposed = _decompose_comp(node, elt)
+        decomposed = _decompose_comp(node, elt, self.groupby_names, self.groupby_mods)
         if decomposed is _ABORT or self._unsafe(decomposed[1]):
             return self._keep(node)
         source, stages = decomposed
@@ -551,6 +549,8 @@ class _Rewriter(ast.NodeTransformer):
 def _decompose_comp(
     comp: ast.ListComp | ast.GeneratorExp | ast.SetComp | ast.DictComp,
     elt: ast.expr,
+    groupby_names: frozenset[str] = frozenset(),
+    groupby_mods: frozenset[str] = frozenset(),
 ) -> tuple[ast.expr, list[tuple[Any, ...]]] | object:
     """Turn a comprehension (single or nested ``for``) into (source, stages)."""
     if any(g.is_async for g in comp.generators):
@@ -568,9 +568,9 @@ def _decompose_comp(
     loop_names: set[str] = set()
     for g in comp.generators:
         loop_names.update(_store_names(g.target))
-    if _closes_over(moved, loop_names):
+    if _closes_over(moved, loop_names, groupby_names, groupby_mods):
         return _ABORT
-    inner = _match_pipeline(gen0.iter)
+    inner = _match_pipeline(gen0.iter, groupby_names, groupby_mods)
     if inner is _ABORT:
         return _ABORT
     source, stages = inner
@@ -587,7 +587,12 @@ def _decompose_comp(
     return source, stages
 
 
-def _closes_over(moved: list[ast.expr], loop_names: set[str]) -> bool:
+def _closes_over(
+    moved: list[ast.expr],
+    loop_names: set[str],
+    groupby_names: frozenset[str] = frozenset(),
+    groupby_mods: frozenset[str] = frozenset(),
+) -> bool:
     """Whether the moved parts make a closure that may outlive the element.
 
     A comprehension's loop variable is one variable for all its elements: a
@@ -598,7 +603,7 @@ def _closes_over(moved: list[ast.expr], loop_names: set[str]) -> bool:
     would keep its own element instead (D60).
     """
     for part in moved:
-        done = _used_at_once(part)
+        done = _used_at_once(part, groupby_names, groupby_mods)
         for node in ast.walk(part):
             if (
                 isinstance(node, (ast.Lambda, ast.GeneratorExp))
@@ -609,7 +614,11 @@ def _closes_over(moved: list[ast.expr], loop_names: set[str]) -> bool:
     return False
 
 
-def _used_at_once(part: ast.expr) -> set[int]:
+def _used_at_once(
+    part: ast.expr,
+    groupby_names: frozenset[str] = frozenset(),
+    groupby_mods: frozenset[str] = frozenset(),
+) -> set[int]:
     """Ids of the lambdas and generators in ``part`` that cannot outlive it.
 
     A generator handed to a reducer is consumed by it; so are ``map`` and
@@ -641,6 +650,21 @@ def _used_at_once(part: ast.expr) -> set[int]:
                 consume(arg)
             if func.id in ("sorted", "min", "max"):
                 done.update(id(kw.value) for kw in node.keywords if kw.arg == "key")
+        elif (isinstance(func, ast.Name) and func.id in groupby_names) or (
+            isinstance(func, ast.Attribute)
+            and func.attr == "groupby"
+            and isinstance(func.value, ast.Name)
+            and func.value.id in groupby_mods
+        ):
+            if node.args:
+                consume(node.args[0])
+            if len(node.args) >= 2:
+                done.add(id(node.args[1]))
+            done.update(
+                id(kw.value)
+                for kw in node.keywords
+                if kw.arg in ("key", "value", "reduce")
+            )
         elif (
             isinstance(func, ast.Attribute)
             and func.attr == "join"
@@ -707,16 +731,20 @@ def _load_names(expr: ast.AST) -> list[str]:
     ]
 
 
-def _match_pipeline(expr: ast.expr) -> tuple[ast.expr, list[tuple[Any, ...]]] | object:
+def _match_pipeline(
+    expr: ast.expr,
+    groupby_names: frozenset[str] = frozenset(),
+    groupby_mods: frozenset[str] = frozenset(),
+) -> tuple[ast.expr, list[tuple[Any, ...]]] | object:
     """Decompose ``expr`` into (source, stages), _ABORT, or a bare source."""
     if isinstance(expr, (ast.SetComp, ast.DictComp)):
         # Set/dict comprehensions under a reducer call change multiplicity
         # semantics (dedup before reduce); keep standard execution.
         return _ABORT
     if isinstance(expr, ast.GeneratorExp):
-        return _decompose_comp(expr, expr.elt)
+        return _decompose_comp(expr, expr.elt, groupby_names, groupby_mods)
     if isinstance(expr, ast.ListComp):
-        decomposed = _decompose_comp(expr, expr.elt)
+        decomposed = _decompose_comp(expr, expr.elt, groupby_names, groupby_mods)
         if decomposed is _ABORT:
             return _ABORT
         # A list comprehension is built in full before anything reads it:
@@ -738,7 +766,7 @@ def _match_pipeline(expr: ast.expr) -> tuple[ast.expr, list[tuple[Any, ...]]] | 
         if name in ("map", "filter") and len(expr.args) == 2:
             if any(isinstance(a, ast.Starred) for a in expr.args):
                 return _ABORT
-            inner = _match_pipeline(expr.args[1])
+            inner = _match_pipeline(expr.args[1], groupby_names, groupby_mods)
             if inner is _ABORT:
                 return _ABORT
             source, stages = inner
@@ -756,7 +784,7 @@ def _match_pipeline(expr: ast.expr) -> tuple[ast.expr, list[tuple[Any, ...]]] | 
         if name == "map" and len(expr.args) > 2:
             return _ABORT  # multi-iterable map is zip-shaped; standard execution
         if name == "reversed" and len(expr.args) == 1:
-            inner = _match_pipeline(expr.args[0])
+            inner = _match_pipeline(expr.args[0], groupby_names, groupby_mods)
             if inner is _ABORT or inner[1]:
                 return _ABORT  # reversed() of an iterator is a TypeError; keep it one
             return inner[0], [("reverse",)]

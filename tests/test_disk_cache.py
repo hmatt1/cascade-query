@@ -409,8 +409,6 @@ def test_clear_disk_cache_without_cache_dir_raises() -> None:
 def test_corrupt_blob_falls_back_to_recompute(
     tmp_path: Path, engine_backend: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if engine_backend != "mdbx":
-        pytest.skip("mdbx internal test")
     # Force even small values into the blob store, which this test corrupts.
     monkeypatch.setattr(disk_cache_mod, "INLINE_VALUE_MAX_BYTES", -1)
     data = tmp_path / "a.txt"
@@ -422,15 +420,23 @@ def test_corrupt_blob_falls_back_to_recompute(
     assert word_count_a(str(data)) == 2
     engine_a.shutdown()
 
-    disk = disk_cache_mod.DiskCache(cache, map_size=1 << 24)
-    import mdbx
+    if engine_backend == "mdbx":
+        disk = disk_cache_mod.DiskCache(cache, map_size=1 << 24)
+        import mdbx
 
-    with disk._begin(write=True) as txn:  # noqa: SLF001
-        with mdbx.Cursor(disk._blobs, txn) as cursor:  # noqa: SLF001
-            keys = [bytes(key) for key, _ in cursor.iter()]
-        for key in keys:
-            disk._blobs.put(txn, key, b"corrupted")  # noqa: SLF001
-    disk.close()
+        with disk._begin(write=True) as txn:  # noqa: SLF001
+            with mdbx.Cursor(disk._blobs, txn) as cursor:  # noqa: SLF001
+                keys = [bytes(key) for key, _ in cursor.iter()]
+            for key in keys:
+                disk._blobs.put(txn, key, b"corrupted")  # noqa: SLF001
+        disk.close()
+    else:
+        import sqlite3
+
+        conn = sqlite3.connect(cache / "cache.db")
+        conn.execute("update blobs set v = ?", (b"corrupted",))
+        conn.commit()
+        conn.close()
 
     runs.clear()
     engine_b, _, _, word_count_b = _session(cache, runs)
@@ -440,10 +446,6 @@ def test_corrupt_blob_falls_back_to_recompute(
 
 
 def test_format_bump_wipes_stale_cache(tmp_path: Path, engine_backend: str) -> None:
-    if engine_backend != "mdbx":
-        pytest.skip("mdbx internal test")
-    if engine_backend != "mdbx":
-        pytest.skip("mdbx internal test")
     data = tmp_path / "a.txt"
     data.write_text("one two")
     cache = tmp_path / "cache"
@@ -453,16 +455,60 @@ def test_format_bump_wipes_stale_cache(tmp_path: Path, engine_backend: str) -> N
     assert word_count_a(str(data)) == 2
     engine_a.shutdown()
 
-    disk = disk_cache_mod.DiskCache(cache, map_size=1 << 24)
-    with disk._begin(write=True) as txn:  # noqa: SLF001
-        disk._sys.put(txn, b"format", (999).to_bytes(4, "big"))  # noqa: SLF001
-    disk.close()
+    if engine_backend == "mdbx":
+        disk = disk_cache_mod.DiskCache(cache, map_size=1 << 24)
+        with disk._begin(write=True) as txn:  # noqa: SLF001
+            disk._sys.put(txn, b"format", (999).to_bytes(4, "big"))  # noqa: SLF001
+        disk.close()
+    else:
+        import sqlite3
+
+        conn = sqlite3.connect(cache / "cache.db")
+        conn.execute(
+            "insert or replace into sys (k, v) values (?, ?)",
+            (b"format", (999).to_bytes(4, "big")),
+        )
+        conn.commit()
+        conn.close()
 
     runs.clear()
     engine_b, _, _, word_count_b = _session(cache, runs)
     assert word_count_b(str(data)) == 2
     assert runs == {"normalized": 1, "word_count": 1}
     engine_b.shutdown()
+
+
+def test_sqlite_vacuum_deletes_unwanted_meta_and_blobs(
+    tmp_path: Path, engine_backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if engine_backend != "sqlite":
+        pytest.skip("sqlite vacuum delete verification")
+    monkeypatch.setattr(disk_cache_mod, "INLINE_VALUE_MAX_BYTES", -1)
+    cache = tmp_path / "cache"
+    with Engine(cache_dir=cache, cache_backend="sqlite") as eng:
+
+        @eng.query
+        def keep() -> str:
+            return "keep-payload"
+
+        @eng.query
+        def drop() -> str:
+            return "drop-payload"
+
+        assert keep() == "keep-payload"
+        assert drop() == "drop-payload"
+        eng.flush_disk()
+
+        eng.prune([("query", keep.id, ())], vacuum_disk=True)
+
+        import sqlite3
+
+        conn = sqlite3.connect(cache / "cache.db")
+        meta_count = conn.execute("select count(*) from meta").fetchone()[0]
+        blob_count = conn.execute("select count(*) from blobs").fetchone()[0]
+        conn.close()
+        assert meta_count == 1
+        assert blob_count == 1
 
 
 def test_unserializable_query_arg_computes_but_skips_disk(tmp_path: Path) -> None:

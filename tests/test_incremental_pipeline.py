@@ -1088,3 +1088,58 @@ def test_unfrozen_or_non_eq_dataclasses_rebuild_safely(engine):
     assert q() == ([99, 2], [[1, 99], [2]], [[99], []], 2, 2)
     xs.append(3)
     assert q() == ([99, 2, 3], [[1, 99], [2], [3]], [[99], [], []], 3, 3)
+
+
+def test_mutable_subclasses_of_builtins_and_frozen_dataclasses_rebuild_safely(engine):
+    from typing import NamedTuple
+
+    class TagStr(str):
+        def __new__(cls, text: str, tag: int = 0):
+            obj = super().__new__(cls, text)
+            obj.tag = tag
+            return obj
+
+    class TagTuple(tuple):
+        def __new__(cls, items: tuple[int, ...], tag: int = 0):
+            obj = super().__new__(cls, items)
+            obj.tag = tag
+            return obj
+
+    class PairNT(NamedTuple):
+        a: int
+        b: int
+
+    @dataclass(frozen=True)
+    class FrozenBase:
+        x: int
+
+    class MutableSub(FrozenBase):
+        def __setattr__(self, name: str, value: object) -> None:
+            object.__setattr__(self, name, value)
+
+    xs = CascadeList(engine, [1, 2])
+
+    @engine.query
+    def q():
+        strs = [TagStr(str(x), x) for x in xs]
+        strs[0].tag += 10
+        tups = [TagTuple((x,), x) for x in xs]
+        tups[0].tag += 10
+        subs = [MutableSub(x) for x in xs]
+        subs[0].x += 10
+        nts = [PairNT(x, x + 1) for x in xs]
+        return (
+            [s.tag for s in strs],
+            [t.tag for t in tups],
+            [s.x for s in subs],
+            nts,
+        )
+
+    assert q() == ([11, 2], [11, 2], [11, 2], [PairNT(1, 2), PairNT(2, 3)])
+    xs.append(3)
+    assert q() == (
+        [11, 2, 3],
+        [11, 2, 3],
+        [11, 2, 3],
+        [PairNT(1, 2), PairNT(2, 3), PairNT(3, 4)],
+    )

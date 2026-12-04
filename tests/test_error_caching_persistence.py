@@ -3,9 +3,10 @@ import tempfile
 from cascade.engine import Engine
 
 
-def test_persistent_error_caching():
+@pytest.mark.parametrize("backend", ("mdbx", "sqlite"))
+def test_persistent_error_caching(backend: str):
     with tempfile.TemporaryDirectory() as tmpdir:
-        engine1 = Engine(cache_dir=tmpdir)
+        engine1 = Engine(cache_dir=tmpdir, cache_backend=backend)
 
         calls1 = 0
 
@@ -22,7 +23,7 @@ def test_persistent_error_caching():
         engine1.shutdown()
 
         # Hydrate in new engine
-        engine2 = Engine(cache_dir=tmpdir)
+        engine2 = Engine(cache_dir=tmpdir, cache_backend=backend)
         calls2 = 0
 
         @engine2.query

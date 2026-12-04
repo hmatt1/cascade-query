@@ -26,8 +26,8 @@ def _abort(engine: Engine, body: Any) -> None:
             raise Abort
 
 
-def _disk_engine(cache_dir: Path) -> Engine:
-    return Engine(cache_dir=cache_dir, cache_backend="sqlite")
+def _disk_engine(cache_dir: Path, backend: str = "sqlite") -> Engine:
+    return Engine(cache_dir=cache_dir, cache_backend=backend)
 
 
 def test_failed_transaction_rolls_back_collections_and_inputs() -> None:
@@ -93,9 +93,12 @@ def test_successful_transaction_commits_collection_changes() -> None:
     assert total() == 6
 
 
-def test_named_collection_writes_to_disk_only_on_commit(tmp_path: Path) -> None:
-    cache_dir = tmp_path / "cache"
-    engine = _disk_engine(cache_dir)
+@pytest.mark.parametrize("backend", ("mdbx", "sqlite"))
+def test_named_collection_writes_to_disk_only_on_commit(
+    tmp_path: Path, backend: str
+) -> None:
+    cache_dir = tmp_path / f"cache_{backend}"
+    engine = _disk_engine(cache_dir, backend)
     tags = CascadeSet(engine, [1, 2], name="tags")
     disk = engine._disk  # noqa: SLF001
     _, tail_before = disk.collection_load("tags")
@@ -111,14 +114,17 @@ def test_named_collection_writes_to_disk_only_on_commit(tmp_path: Path) -> None:
     engine.flush_disk()
     engine.shutdown()
 
-    reloaded_engine = _disk_engine(cache_dir)
+    reloaded_engine = _disk_engine(cache_dir, backend)
     reloaded = CascadeSet(reloaded_engine, name="tags")
     assert set(reloaded) == {2, 3}
     reloaded_engine.shutdown()
 
 
-def test_unpersistable_value_in_transaction_fails_at_the_call(tmp_path: Path) -> None:
-    engine = _disk_engine(tmp_path / "cache")
+@pytest.mark.parametrize("backend", ("mdbx", "sqlite"))
+def test_unpersistable_value_in_transaction_fails_at_the_call(
+    tmp_path: Path, backend: str
+) -> None:
+    engine = _disk_engine(tmp_path / f"cache_{backend}", backend)
     rows = CascadeList(engine, [1], name="rows")
     with pytest.raises(PersistentCacheError):
         with engine.transaction():
@@ -134,9 +140,12 @@ def test_unpersistable_value_in_transaction_fails_at_the_call(tmp_path: Path) ->
     engine.shutdown()
 
 
-def test_aborted_transaction_does_not_trigger_disk_compaction(tmp_path: Path) -> None:
-    cache_dir = tmp_path / "cache"
-    engine = _disk_engine(cache_dir)
+@pytest.mark.parametrize("backend", ("mdbx", "sqlite"))
+def test_aborted_transaction_does_not_trigger_disk_compaction(
+    tmp_path: Path, backend: str
+) -> None:
+    cache_dir = tmp_path / f"cache_{backend}"
+    engine = _disk_engine(cache_dir, backend)
     tags = CascadeSet(engine, name="tags")
     tags._core.compact_every = 4  # noqa: SLF001
 
@@ -149,7 +158,7 @@ def test_aborted_transaction_does_not_trigger_disk_compaction(tmp_path: Path) ->
     engine.flush_disk()
     engine.shutdown()
 
-    reloaded_engine = _disk_engine(cache_dir)
+    reloaded_engine = _disk_engine(cache_dir, backend)
     assert set(CascadeSet(reloaded_engine, name="tags")) == set()
     reloaded_engine.shutdown()
 

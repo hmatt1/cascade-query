@@ -28,6 +28,7 @@ per-item function before execution.
 from __future__ import annotations
 
 import itertools
+import math
 import threading
 from bisect import bisect_left, bisect_right, insort
 from dataclasses import dataclass, field, fields as _dataclass_fields
@@ -646,7 +647,22 @@ def groupby(
     return {k: reduce(vs) for k, vs in buckets.items()}
 
 
-def _make_group_bucket(reduce_kind: str, reverse: bool) -> _Reducer:
+def _same_key(a: Any, b: Any) -> bool:
+    """Whether ``a`` and ``b`` are indistinguishable as Python dict keys."""
+    if type(a) is not type(b) or a != b:
+        return False
+    if isinstance(a, float):
+        return a != 0.0 or math.copysign(1.0, a) == math.copysign(1.0, b)
+    if isinstance(a, complex):
+        return (
+            a.real != 0.0 or math.copysign(1.0, a.real) == math.copysign(1.0, b.real)
+        ) and (
+            a.imag != 0.0 or math.copysign(1.0, a.imag) == math.copysign(1.0, b.imag)
+        )
+    return True
+
+
+def _make_group_bucket(reduce_kind: str) -> _Reducer:
     if reduce_kind in ("tuple", "list"):
         return _ListReducer()
     if reduce_kind in ("set", "frozenset"):
@@ -656,7 +672,9 @@ def _make_group_bucket(reduce_kind: str, reverse: bool) -> _Reducer:
     if reduce_kind == "sum":
         return _SumReducer()
     if reduce_kind in ("min", "max"):
-        return _MinMaxReducer(reduce_kind, reverse)
+        # _GroupByReducer.result() supplies per-group uids already in final
+        # iteration order (including reversed), so buckets stay forward-ordered.
+        return _MinMaxReducer(reduce_kind, False)
     return _AnyAllReducer(reduce_kind)
 
 
@@ -673,25 +691,32 @@ class _GroupByReducer(_Reducer):
         self.groups: dict[Any, _Reducer] = {}
         self.counts: dict[Any, int] = {}
         self.in_order: bool = not reverse
-        self.has_nan_key: bool = False
+        self.nan_uids: set[Any] = set()
         self.unfrozen_value: bool = False
         self._watch_values: bool = self.reduce_kind in _GROUPBY_VALUE_KINDS
+
+    @property
+    def has_nan_key(self) -> bool:
+        return bool(self.nan_uids)
 
     def add(self, uid: Any, value: Any, appended: bool) -> None:
         k = self.key_fn(value)
         v = value if self.value_fn is None else self.value_fn(value)
         # Validate hashability before mutating state; NaN keys never match
-        # themselves in a Python dict, so fall back to plain groupby.
+        # themselves in a Python dict, so fall back to plain groupby while any
+        # NaN key is present.
         hash(k)
         if isinstance(k, (float, complex)) and k != k:
-            self.has_nan_key = True
+            self.nan_uids.add(uid)
             return
-        if self._watch_values and not self.unfrozen_value and not _frozen(v):
+        if not self.unfrozen_value and (
+            not _frozen(k) or (self._watch_values and not _frozen(v))
+        ):
             self.unfrozen_value = True
         bucket = self.groups.get(k)
         created = bucket is None
         if created:
-            bucket = _make_group_bucket(self.reduce_kind, self.reverse)
+            bucket = _make_group_bucket(self.reduce_kind)
         bucket.add(uid, v, appended and not self.reverse)
         if created:
             self.groups[k] = bucket
@@ -703,6 +728,7 @@ class _GroupByReducer(_Reducer):
             self.in_order = False
 
     def discard(self, uid: Any) -> None:
+        self.nan_uids.discard(uid)
         k = self.uid_to_key.pop(uid, None)
         if k is None:
             return
@@ -719,14 +745,17 @@ class _GroupByReducer(_Reducer):
         new_k = self.key_fn(value)
         new_v = value if self.value_fn is None else self.value_fn(value)
         hash(new_k)
+        self.nan_uids.discard(uid)
         if isinstance(new_k, (float, complex)) and new_k != new_k:
             self.discard(uid)
-            self.has_nan_key = True
+            self.nan_uids.add(uid)
             return
-        if self._watch_values and not self.unfrozen_value and not _frozen(new_v):
+        if not self.unfrozen_value and (
+            not _frozen(new_k) or (self._watch_values and not _frozen(new_v))
+        ):
             self.unfrozen_value = True
         old_k = self.uid_to_key.get(uid)
-        if old_k is not None and old_k == new_k and type(old_k) is type(new_k):
+        if old_k is not None and _same_key(old_k, new_k):
             self.groups[old_k].replace(uid, new_v)
             self.uid_to_key[uid] = new_k
             return
@@ -735,7 +764,7 @@ class _GroupByReducer(_Reducer):
         bucket = self.groups.get(new_k)
         created = bucket is None
         if created:
-            bucket = _make_group_bucket(self.reduce_kind, self.reverse)
+            bucket = _make_group_bucket(self.reduce_kind)
         bucket.add(uid, new_v, False)
         if created:
             self.groups[new_k] = bucket
@@ -777,7 +806,7 @@ class _GroupByReducer(_Reducer):
                 order=lambda u=uids: u,
                 reverse=False,
                 args=ctx.args,
-                positions=ctx.positions,
+                positions=lambda _us, u=uids: {uid: idx for idx, uid in enumerate(u)},
             )
             out[k] = self._wrap(self.groups[k].result(sub_ctx))
         return out
@@ -826,6 +855,7 @@ def _fuse(stages: tuple[tuple[Any, ...], ...]) -> Callable[[Any], tuple[bool, An
 # Reducers whose result holds the values the stages made.
 _HANDS_OUT_VALUES = frozenset({"list", "set", "dict", "sorted", "min", "max"})
 _FROZEN_TYPES = (int, float, complex, str, bytes, type(None))
+_EXACT_FROZEN_TYPES = frozenset({int, bool, float, complex, str, bytes, type(None)})
 
 
 def _frozen(value: Any) -> bool:
@@ -835,14 +865,20 @@ def _frozen(value: Any) -> bool:
     new NaN object each time, and a set or dict tells NaN objects apart
     (``{f(x) for _ in (0, 1)}`` holds two). See D46 for a captured one.
     """
-    if isinstance(value, (float, complex)):
-        return value == value
-    if isinstance(value, _FROZEN_TYPES):
-        return True
-    if isinstance(value, (tuple, frozenset)):
-        return all(_frozen(item) for item in value)
     cls = type(value)
-    params = getattr(cls, "__dataclass_params__", None)
+    if cls in _EXACT_FROZEN_TYPES:
+        return value == value if cls in (float, complex) else True
+    if cls in (tuple, frozenset):
+        return all(_frozen(item) for item in value)
+    if isinstance(value, _FROZEN_TYPES):
+        return getattr(value, "__dict__", None) is None and (
+            value == value if isinstance(value, (float, complex)) else True
+        )
+    if isinstance(value, (tuple, frozenset)):
+        return getattr(value, "__dict__", None) is None and all(
+            _frozen(item) for item in value
+        )
+    params = cls.__dict__.get("__dataclass_params__")
     if params is not None and params.frozen and params.eq:
         dc_fields = _dataclass_fields(cls)
         inst_dict = getattr(value, "__dict__", None)

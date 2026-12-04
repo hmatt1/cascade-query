@@ -760,3 +760,155 @@ def test_in_memory_disk_methods_shutdown_no_wait_and_diamond_vacuum(
             thread.join(timeout=5.0)
         if engine._disk is not None:  # noqa: SLF001
             engine._disk.close()  # noqa: SLF001
+
+
+def test_effects_equal_unencodable_effect_disables_early_cutoff() -> None:
+    """Unencodable effect values cause _effects_equal to return False."""
+    engine = Engine()
+    acc = engine.accumulator("opaque")
+    runs = {"parent": 0}
+
+    @engine.input
+    def x() -> int:
+        return 1
+
+    @engine.query
+    def child() -> int:
+        acc.push(object())
+        return x() * 0  # always returns 0, but effect is unencodable
+
+    @engine.query
+    def parent() -> int:
+        runs["parent"] += 1
+        return child() + 1
+
+    assert parent() == 1
+    assert runs["parent"] == 1
+    x.set(2)
+    assert parent() == 1
+    # Because _effects_equal cannot hash object(), child's change stamp bumps
+    # and parent must recompute.
+    assert runs["parent"] == 2
+
+
+def test_default_input_hash_for_disk_closes_async_default(tmp_path: Path) -> None:
+    """Persisting a query whose unset input has an async default skips disk cleanly."""
+    with Engine(cache_dir=tmp_path / "async_def_cache", cache_backend="sqlite") as eng:
+
+        @eng.input
+        async def async_inp() -> int:
+            return 7
+
+        @eng.query
+        async def reader() -> int:
+            return await async_inp() + 1
+
+        async def run() -> int:
+            # Read at a snapshot so the default is NOT stored in input_versions,
+            # forcing _default_input_hash_for_disk to call async_inp().
+            snap = eng.snapshot()
+            try:
+                return await reader(snapshot=snap)
+            finally:
+                snap.release()
+
+        assert asyncio.run(run()) == 8
+        eng.flush_disk()
+        # Direct helper check when an unset async input default is queried for disk
+        h = eng._evaluator._observed_dep_fingerprint(  # noqa: SLF001
+            ("input", async_inp.id, ()), -1, 0
+        )
+        assert h is None
+
+
+def test_nested_fixed_point_cycles_and_diamond_cycle_head_check() -> None:
+    """Exercise _cycle_external_reads with nested cycles and _depends_on_cycle_head diamond/eviction."""
+    engine = Engine()
+
+    @engine.input
+    def base() -> int:
+        return 1
+
+    @engine.query(fixed_point=0)
+    def inner_head() -> int:
+        v = inner_member()
+        return min(v + base(), 3)
+
+    @engine.query
+    def inner_member() -> int:
+        return inner_head()
+
+    @engine.query(fixed_point=0)
+    def outer_head() -> int:
+        v = outer_member()
+        return min(v + inner_head(), 6)
+
+    @engine.query
+    def outer_member() -> int:
+        return outer_head()
+
+    assert outer_head() == 6
+
+    # Diamond graph with an evicted memo checked by _depends_on_cycle_head
+    @engine.query
+    def leaf_q() -> int:
+        return base()
+
+    @engine.query
+    def left_q() -> int:
+        return leaf_q() + 1
+
+    @engine.query
+    def right_q() -> int:
+        return leaf_q() + 2
+
+    @engine.query
+    def top_q() -> int:
+        return left_q() + right_q()
+
+    assert top_q() == 5
+    ev = engine._evaluator  # noqa: SLF001
+    top_memo = engine._store.memos[("query", top_q.id, ())]  # noqa: SLF001
+    # Build a runtime whose stack has an active fixed-point head so
+    # _reads_a_head_running_here walks the diamond graph.
+    from cascade._runtime import RuntimeFrame, RuntimeState
+
+    snap = engine.snapshot()
+    try:
+        frame = RuntimeFrame(
+            key=("query", outer_head.id, ()),
+            deps={},
+            is_head=True,
+        )
+        rt = RuntimeState(
+            snapshot=snap,
+            stack=[frame],
+            root_effects=None,
+            staged_root_effects={},
+            cancel_epoch=None,
+            snapshot_explicit=False,
+        )
+        # Diamond visits leaf_q twice (hits `dep_key in seen`)
+        assert ev._reads_a_head_running_here(top_memo, rt) is False  # noqa: SLF001
+        # Evict leaf_q so `memo is None` branch is also taken
+        with engine._store.lock:  # noqa: SLF001
+            engine._store.drop_memo_locked(("query", leaf_q.id, ()))  # noqa: SLF001
+        assert ev._reads_a_head_running_here(top_memo, rt) is False  # noqa: SLF001
+    finally:
+        snap.release()
+
+
+def test_leave_wait_clears_blocked_thread_entry_for_task() -> None:
+    """_leave_wait clears both task agent and blocked-thread waiting_on entries."""
+    engine = Engine()
+    ev = engine._evaluator  # noqa: SLF001
+    slot = object()
+    tid = threading.get_ident()
+    fake_task = object()
+    with engine._store.lock:  # noqa: SLF001
+        engine._store.waiting_on[fake_task] = slot  # type: ignore[assignment]  # noqa: SLF001
+        engine._store.waiting_on[tid] = slot  # type: ignore[assignment]  # noqa: SLF001
+    ev._leave_wait(fake_task, slot)  # type: ignore[arg-type]  # noqa: SLF001
+    with engine._store.lock:  # noqa: SLF001
+        assert fake_task not in engine._store.waiting_on  # noqa: SLF001
+        assert tid not in engine._store.waiting_on  # noqa: SLF001

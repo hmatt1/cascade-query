@@ -326,27 +326,228 @@ def test_groupby_safety_guards_shadowing_and_disk_persistence(tmp_path) -> None:
         assert set_grouped(snapshot=snap) == {1: 4, 0: 2}
         assert set_grouped() == {1: 9, 0: 6}
 
-    # Disk persistence with named collection
-    cache_dir = tmp_path / "gb_cache"
-    with Engine(cache_dir=cache_dir, cache_backend="sqlite") as e1:
-        items = CascadeList(e1, [1, 2, 3], name="items")
+    # Disk persistence with named collection (both backends)
+    for backend in ("mdbx", "sqlite"):
+        cache_dir = tmp_path / f"gb_cache_{backend}"
+        with Engine(cache_dir=cache_dir, cache_backend=backend) as e1:
+            items = CascadeList(e1, [1, 2, 3], name="items")
 
-        @e1.query(name="persisted_gb")
-        def persisted_gb():
-            return groupby(items, key=lambda x: x % 2)
+            @e1.query(name="persisted_gb")
+            def persisted_gb():
+                return groupby(items, key=lambda x: x % 2)
 
-        assert persisted_gb() == {1: (1, 3), 0: (2,)}
+            assert persisted_gb() == {1: (1, 3), 0: (2,)}
 
-    with Engine(cache_dir=cache_dir, cache_backend="sqlite") as e2:
-        items2 = CascadeList(e2, name="items")
+        with Engine(cache_dir=cache_dir, cache_backend=backend) as e2:
+            items2 = CascadeList(e2, name="items")
 
-        @e2.query(name="persisted_gb")
-        def persisted_gb2():
-            return groupby(items2, key=lambda x: x % 2)
+            @e2.query(name="persisted_gb")
+            def persisted_gb2():
+                return groupby(items2, key=lambda x: x % 2)
 
-        assert persisted_gb2() == {1: (1, 3), 0: (2,)}
-        items2.append(4)
-        assert persisted_gb2() == {1: (1, 3), 0: (2, 4)}
+            assert persisted_gb2() == {1: (1, 3), 0: (2,)}
+            items2.append(4)
+            assert persisted_gb2() == {1: (1, 3), 0: (2, 4)}
+
+
+def test_groupby_replace_unfrozen_filtered_and_invalid_runtime_args() -> None:
+    engine = Engine()
+    xs = CascadeList(engine, [-2, 1, 2])
+
+    # Filtered groupby: replacing a filtered-out element with a passing one
+    # exercises _GroupByReducer.replace(old_k=None) and out-of-order result()
+    # skipping filtered-out uids.
+    @engine.query
+    def pos_groups():
+        return groupby((x for x in xs if x > 0), key=lambda x: x % 2)
+
+    assert pos_groups() == {1: (1,), 0: (2,)}
+    xs[0] = 3  # previously filtered out -> now enters group 1 at front
+    assert pos_groups() == {1: (3, 1), 0: (2,)}
+    xs[1] = -5  # leaves group 1, leaving a filtered-out uid in iteration_order
+    assert pos_groups() == {1: (3,), 0: (2,)}
+
+    # Replacing a frozen value with an unfrozen value triggers rebuild safety
+    ys = CascadeList(engine, [1, 2])
+
+    @engine.query
+    def maybe_mutable():
+        g = groupby(
+            ys,
+            key=lambda x: x,
+            value=lambda x: [x] if x == 99 else x,
+            reduce=list,
+        )
+        if 99 in g:
+            g[99][0].append(1)
+        return g
+
+    assert maybe_mutable() == {1: [1], 2: [2]}
+    ys[0] = 99
+    assert maybe_mutable()[99] == [[99, 1]]
+    ys.append(3)
+    assert maybe_mutable()[99] == [[99, 1]]
+
+    # Non-callable key= or value= at runtime inside a rewritten query falls back
+    # cleanly and raises TypeError.
+    bad_key = engine.input(lambda: 123, name="bad_key")
+    bad_val = engine.input(lambda: 456, name="bad_val")
+
+    @engine.query(cache_exceptions=False)
+    def bad_key_q():
+        return groupby(ys, key=bad_key())
+
+    @engine.query(cache_exceptions=False)
+    def bad_val_q():
+        return groupby(ys, key=lambda x: 0, value=bad_val())
+
+    with pytest.raises(TypeError, match="key must be callable"):
+        bad_key_q()
+    with pytest.raises(TypeError, match="value must be callable"):
+        bad_val_q()
+
+
+def test_groupby_reversed_min_max_tiebreaking() -> None:
+    """groupby(reversed(xs), ..., reduce=min/max) must not double-reverse ties."""
+    engine = Engine()
+    xs = CascadeList(engine, [1, 1.0])
+
+    @engine.query
+    def rw():
+        return (
+            groupby(reversed(xs), key=lambda x: 0, reduce=min),
+            groupby(reversed(xs), key=lambda x: 0, reduce=max),
+        )
+
+    @engine.query(incremental_per_element=False)
+    def plain():
+        return (
+            groupby(reversed(xs), key=lambda x: 0, reduce=min),
+            groupby(reversed(xs), key=lambda x: 0, reduce=max),
+        )
+
+    assert getattr(rw.raw, "__cascade_rewritten__", False)
+    for step in range(4):
+        r_min, r_max = rw()
+        p_min, p_max = plain()
+        assert type(r_min[0]) is type(p_min[0]), f"min mismatch at step {step}"
+        assert type(r_max[0]) is type(p_max[0]), f"max mismatch at step {step}"
+        if step == 0:
+            xs.insert(0, 1.0)
+        elif step == 1:
+            xs[2] = 1
+        elif step == 2:
+            # Grow past 16 items so _settle uses positions() too
+            xs.extend([2] * 18)
+            xs.insert(0, 1.0)
+
+
+def test_groupby_signed_zero_key_replacement() -> None:
+    """Replacing +0.0 with -0.0 (or complex signed zero) must update the dict key sign."""
+    import math
+
+    engine = Engine()
+    xs = CascadeList(engine, [0.0, 1.0])
+
+    @engine.query
+    def rw():
+        return groupby(xs, key=lambda x: x)
+
+    @engine.query(incremental_per_element=False)
+    def plain():
+        return groupby(xs, key=lambda x: x)
+
+    assert getattr(rw.raw, "__cascade_rewritten__", False)
+    _ = rw(), plain()
+    xs[0] = -0.0
+    k_rw = next(iter(rw().keys()))
+    k_pl = next(iter(plain().keys()))
+    assert math.copysign(1.0, k_rw) == math.copysign(1.0, k_pl) == -1.0
+
+    # Complex signed zero
+    cs = CascadeList(engine, [complex(0.0, 0.0), complex(1.0, 0.0)])
+
+    @engine.query
+    def rw_c():
+        return groupby(cs, key=lambda x: x)
+
+    @engine.query(incremental_per_element=False)
+    def plain_c():
+        return groupby(cs, key=lambda x: x)
+
+    _ = rw_c(), plain_c()
+    cs[0] = complex(-0.0, -0.0)
+    kc_rw = next(iter(rw_c().keys()))
+    kc_pl = next(iter(plain_c().keys()))
+    assert math.copysign(1.0, kc_rw.real) == math.copysign(1.0, kc_pl.real) == -1.0
+    assert math.copysign(1.0, kc_rw.imag) == math.copysign(1.0, kc_pl.imag) == -1.0
+
+
+def test_groupby_mutable_hashable_key_rebuilds_safely() -> None:
+    """Mutable hashable group keys mutated by the query body must not leak across runs."""
+
+    class _MutableKey:
+        def __init__(self, v: int) -> None:
+            self.v = v
+
+    engine = Engine()
+    xs = CascadeList(engine, [1, 2])
+
+    @engine.query
+    def rw() -> list[int]:
+        g = groupby(xs, key=lambda x: _MutableKey(x), reduce=len)
+        for k in g:
+            k.v += 10
+        return [k.v for k in g]
+
+    @engine.query(incremental_per_element=False)
+    def plain() -> list[int]:
+        g = groupby(xs, key=lambda x: _MutableKey(x), reduce=len)
+        for k in g:
+            k.v += 10
+        return [k.v for k in g]
+
+    assert getattr(rw.raw, "__cascade_rewritten__", False)
+    assert rw() == plain() == [11, 12]
+    xs.append(3)
+    assert rw() == plain() == [11, 12, 13]
+
+
+def test_groupby_nan_key_recovery_resumes_incrementality() -> None:
+    """After a NaN key is removed or replaced, groupby resumes incremental execution."""
+    engine = Engine()
+    xs = CascadeList(engine, [1.0, 2.0, float("nan")])
+
+    def key_fn(x: float) -> float:
+        key_fn.calls += 1  # type: ignore[attr-defined]
+        return x
+
+    key_fn.calls = 0  # type: ignore[attr-defined]
+
+    @engine.query
+    def grouped():
+        return groupby(xs, key=key_fn, reduce=len)
+
+    assert getattr(grouped.raw, "__cascade_rewritten__", False)
+    assert len(grouped()) == 3
+    # Remove the NaN element -> next run recovers and stays incremental
+    xs.pop()
+    assert grouped() == {1.0: 1, 2.0: 1}
+    calls_before = key_fn.calls  # type: ignore[attr-defined]
+    xs.append(3.0)
+    assert grouped() == {1.0: 1, 2.0: 1, 3.0: 1}
+    # Only the single newly appended element should invoke key_fn
+    assert key_fn.calls - calls_before == 1  # type: ignore[attr-defined]
+
+    # Also test replace with NaN then replace back to normal
+    xs[0] = float("nan")
+    assert len(grouped()) == 3
+    xs[0] = 4.0
+    assert grouped() == {4.0: 1, 2.0: 1, 3.0: 1}
+    calls_before2 = key_fn.calls  # type: ignore[attr-defined]
+    xs.append(5.0)
+    assert grouped() == {4.0: 1, 2.0: 1, 3.0: 1, 5.0: 1}
+    assert key_fn.calls - calls_before2 == 1  # type: ignore[attr-defined]
 
 
 def test_groupby_concurrent_reads_and_mutations() -> None:

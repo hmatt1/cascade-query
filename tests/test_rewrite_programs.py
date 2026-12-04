@@ -75,7 +75,7 @@ import pytest
 from hypothesis import HealthCheck, assume, event, given, note, settings
 from hypothesis import strategies as st
 
-from cascade import CascadeDict, CascadeList, CascadeSet, Engine
+from cascade import CascadeDict, CascadeList, CascadeSet, Engine, groupby
 from tests.test_rewrite_differential import (
     _apply_dict_op,
     _apply_list_op,
@@ -214,7 +214,7 @@ EXPR_KINDS = ("literal", "binop", "factor", "cond", "generic")
 PIPE_KINDS = ("comp", "map", "filter", "reversed", "nested", "two_for", "eager")
 TOP_KINDS = (
     *("value", "list", "sorted", "set", "setcomp", "dict", "join"),
-    *("fold", "decided"),
+    *("fold", "decided", "groupby", "flatmap"),
 )
 # Elements that raise for some values and not for others.
 PARTIALS = (
@@ -510,6 +510,63 @@ class _Writer:
             return f"{{{var}: {elt} for {var} in {source}}}"
         if kind == "join":
             return f'",".join(map(str, {self.pipe(names, 1)}))'
+        if kind == "groupby":
+            source = self.choice(
+                (
+                    self.source(),
+                    f"reversed({self.choice(LIST_SOURCES)})",
+                    self.pipe(names, 1),
+                    f"(y for x in {self.source()} for y in (x, x))",
+                )
+            )
+            key = self.key(names)
+            val = self.choice(("", f", value={self.choice(self.helpers)}"))
+            red = self.choice(
+                (
+                    "",
+                    ", reduce=tuple",
+                    ", reduce=list",
+                    ", reduce=set",
+                    ", reduce=frozenset",
+                    ", reduce=len",
+                    ", reduce=sum",
+                    ", reduce=min",
+                    ", reduce=max",
+                    ", reduce=any",
+                    ", reduce=all",
+                )
+            )
+            return f"groupby({source}, key={key}{val}{red})"
+        if kind == "flatmap":
+            var = self.choice(LOOP_NAMES)
+            other = next(n for n in LOOP_NAMES if n != var)
+            source = self.choice(
+                (self.source(), f"reversed({self.choice(LIST_SOURCES)})")
+            )
+            inner_iter = self.choice((f"({var}, {var})", f"({var},)", var))
+            elt = self.element((*names, var, other), 1)
+            cond = (
+                f" if {self.cond((*names, var, other), 1)}"
+                if self.draw(st.booleans())
+                else ""
+            )
+            gen = f"({elt} for {var} in {source} for {other} in {inner_iter}{cond})"
+            form = self.choice(
+                ("list", "set", "sum", "len", "min", "max", "sorted", "any", "all")
+            )
+            if form == "list":
+                return (
+                    f"[{elt} for {var} in {source} for {other} in {inner_iter}{cond}]"
+                )
+            if form == "set":
+                return (
+                    f"{{{elt} for {var} in {source} for {other} in {inner_iter}{cond}}}"
+                )
+            if form == "len":
+                return f"len([{elt} for {var} in {source} for {other} in {inner_iter}{cond}])"
+            if form == "sorted":
+                return self.keyed(names, gen)
+            return f"{form}({gen})"
         return self.expr(names, 0)
 
     def key(self, names: tuple[str, ...]) -> str:
@@ -981,6 +1038,7 @@ def _helpers(push: Callable[[Any], None]) -> dict[str, Any]:
         "seen": seen,
         "keyed": keyed,
         "agen": _agen,
+        "groupby": groupby,
     }
 
 

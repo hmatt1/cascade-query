@@ -262,6 +262,192 @@ def test_flatmap_lazy_short_circuit_and_error_recovery() -> None:
     del ys[0]
     assert flat_sum() == 7
 
+    # Error mid-way through reducer.add() rolls back already-added children
+    # (both on add and on replace).
+    from cascade import groupby
+
+    bad_gb = CascadeList(engine, [(1, [2])])
+
+    @engine.query(cache_exceptions=False)
+    def gb_flat() -> dict[int, tuple[int, ...]]:
+        return groupby((v for row in bad_gb for v in row), key=lambda x: x)
+
+    with pytest.raises(TypeError):
+        gb_flat()
+    bad_gb[0] = (1, 2)
+    assert gb_flat() == {1: (1,), 2: (2,)}
+    # Replace a valid row with one that adds child 0 then fails on child 1
+    bad_gb[0] = (3, [4])
+    with pytest.raises(TypeError):
+        gb_flat()
+    bad_gb[0] = (3, 4)
+    assert gb_flat() == {3: (3,), 4: (4,)}
+
+
+def test_flatmap_tiebreaking_positions_forward_and_reversed() -> None:
+    """Exercise _flat_positions_at for both forward and outer-reversed flatmaps."""
+    engine = Engine()
+    # Need >= 16 emitted elements so _OrderedKeyReducer._settle uses
+    # ctx.positions() (len(keys) * 16 <= tree._len) instead of _renumber().
+    xs = CascadeList(
+        engine,
+        [((i, f"a{i}"), (i + 100, f"b{i}")) for i in range(10)],
+    )
+
+    @engine.query
+    def fwd_sorted() -> list[tuple[int, str]]:
+        return sorted((item for row in xs for item in row), key=lambda p: p[0])
+
+    @engine.query
+    def rev_sorted() -> list[tuple[int, str]]:
+        return sorted(
+            (item for row in reversed(xs) for item in row), key=lambda p: p[0]
+        )
+
+    assert fwd_sorted()[0] == (0, "a0")
+    assert rev_sorted()[0] == (0, "a0")
+
+    # Insert at index 0 with a key (0) that ties an existing element -> _settle
+    # calls _flat_positions_at for both forward and outer-reversed flatmaps.
+    xs.insert(0, ((0, "first"),))
+    assert fwd_sorted()[:2] == [(0, "first"), (0, "a0")]
+    assert rev_sorted()[:2] == [(0, "a0"), (0, "first")]
+
+
+_FLATMAP_CANCEL_STATE: dict[str, object] = {}
+
+
+def _flatmap_cancel_step_replace(v: int) -> int:
+    if v >= 10:
+        _FLATMAP_CANCEL_STATE["entered"].set()  # type: ignore[attr-defined]
+        _FLATMAP_CANCEL_STATE["gate"].wait(5)  # type: ignore[attr-defined]
+        return _FLATMAP_CANCEL_STATE["checked"](v)  # type: ignore[operator]
+    return v
+
+
+def test_flatmap_cancellation_during_add_and_replace() -> None:
+    """QueryCancelled raised inside a flatmap stage propagates cleanly on add & replace."""
+    import threading
+    from cascade import QueryCancelled
+
+    engine = Engine()
+    xs = CascadeList(engine, [(1, 2)])
+    gate = threading.Event()
+    entered = threading.Event()
+
+    @engine.input
+    def bump() -> int:
+        return 0
+
+    @engine.query
+    def checked(v: int) -> int:
+        return v + bump()
+
+    def maybe_block_add(v: int) -> int:
+        entered.set()
+        gate.wait(5)
+        return checked(v)
+
+    @engine.query
+    def total_add() -> int:
+        return sum(maybe_block_add(v) for row in xs for v in row)
+
+    # 1. Cancel during initial/add ingestion
+    fut = engine.submit(total_add)
+    assert entered.wait(5)
+    bump.set(1)
+    gate.set()
+    with pytest.raises(QueryCancelled):
+        fut.result(timeout=5)
+    assert total_add() == 5
+
+    # 2. Cancel during replace ingestion: initial run is pure (no Cascade reads,
+    # no unhashable closure cells) so the pipeline stays cached and ingests the
+    # replace diff incrementally.
+    ys = CascadeList(engine, [(1, 2)])
+    gate.clear()
+    entered.clear()
+    _FLATMAP_CANCEL_STATE.update(gate=gate, entered=entered, checked=checked)
+
+    @engine.query
+    def total_replace() -> int:
+        return sum(_flatmap_cancel_step_replace(v) for row in ys for v in row)
+
+    try:
+        assert total_replace() == 3
+        ys[0] = (10, 20)
+        fut2 = engine.submit(total_replace)
+        assert entered.wait(5)
+        bump.set(2)
+        gate.set()
+        with pytest.raises(QueryCancelled):
+            fut2.result(timeout=5)
+        assert total_replace() == 34
+    finally:
+        _FLATMAP_CANCEL_STATE.clear()
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("backend", ("mdbx", "sqlite"))
+def test_flatmap_disk_persistence(tmp_path, backend: str) -> None:
+    cache_dir = tmp_path / f"flatmap_{backend}"
+    with Engine(cache_dir=cache_dir, cache_backend=backend) as e1:
+        groups = CascadeDict(e1, {"a": (1, 2), "b": (3,)}, name="groups")
+
+        @e1.query(name="flat_total")
+        def flat_total() -> int:
+            return sum(v for vals in groups.values() for v in vals)
+
+        assert flat_total() == 6
+
+    with Engine(cache_dir=cache_dir, cache_backend=backend) as e2:
+        groups2 = CascadeDict(e2, name="groups")
+
+        @e2.query(name="flat_total")
+        def flat_total2() -> int:
+            return sum(v for vals in groups2.values() for v in vals)
+
+        assert flat_total2() == 6
+        groups2["b"] = (3, 4)
+        assert flat_total2() == 10
+
+
+def test_flatmap_concurrent_reads_and_mutations() -> None:
+    import threading
+
+    engine = Engine()
+    d = CascadeDict(engine, {f"p{i}": (i, i + 1) for i in range(5)})
+
+    @engine.query
+    def flat_sum() -> int:
+        return sum(v for vals in d.values() for v in vals)
+
+    errors: list[BaseException] = []
+
+    def reader() -> None:
+        try:
+            for _ in range(30):
+                res = flat_sum()
+                assert isinstance(res, int) and res >= 0
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def writer() -> None:
+        try:
+            for step in range(20):
+                d[f"p{step % 5}"] = (step, step + 1, step + 2)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=reader) for _ in range(3)] + [
+        threading.Thread(target=writer)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+
 
 def test_flatmap_safety_guards_and_snapshots() -> None:
     engine = Engine()

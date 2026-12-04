@@ -950,14 +950,14 @@ class SqliteDiskCache:
                 # Meta
                 rows = self._conn.execute("select k from meta").fetchall()
                 for row in rows:
-                    if row[0] not in wanted_entries:  # pragma: no cover
+                    if row[0] not in wanted_entries:
                         self._conn.execute("delete from meta where k = ?", (row[0],))
 
                 # Blobs
                 wanted_blobs_bytes = {b.encode("ascii") for b in wanted_blobs}
                 rows = self._conn.execute("select k from blobs").fetchall()
                 for row in rows:
-                    if row[0] not in wanted_blobs_bytes:  # pragma: no cover
+                    if row[0] not in wanted_blobs_bytes:
                         self._conn.execute("delete from blobs where k = ?", (row[0],))
 
                 self._conn.execute("commit")

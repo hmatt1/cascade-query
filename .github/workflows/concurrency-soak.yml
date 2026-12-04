@@ -74,6 +74,11 @@ jobs:
               "tests/test_transaction_ownership.py",
               "tests/test_cancellation_joins.py",
               "tests/test_dirty_propagation.py",
+              "tests/test_hooks.py",
+              "tests/test_groupby.py",
+              "tests/test_flatmap.py",
+              "tests/test_pipeline_lock_waits.py",
+              "tests/test_async_parity.py",
           ]
 
           for i in range(1, rounds + 1):
