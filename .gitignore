@@ -33,3 +33,6 @@ coverage.json
 /docs/sg_execution_times.rst
 my_cascade_cache/
 my_cascade_cache_perf/
+
+# Front-end tooling for the docs theme
+node_modules/

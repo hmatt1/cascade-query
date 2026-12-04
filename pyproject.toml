@@ -21,7 +21,6 @@ disk = [
     "msgpack",
 ]
 docs = [
-    "furo",
     "myst-parser",
     "sphinx>=8.0",
     "sphinx-autodoc-typehints",

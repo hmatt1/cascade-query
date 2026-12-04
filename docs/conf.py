@@ -5,10 +5,13 @@ from __future__ import annotations
 import importlib.metadata
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
 from sphinx_gallery.sorting import ExplicitOrder, FileNameSortKey
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "_ext"))
 
 # -- Project information -----------------------------------------------------
 
@@ -25,6 +28,7 @@ version = ".".join(release.split(".")[:2])
 # -- General configuration ---------------------------------------------------
 
 extensions = [
+    "astryx_theme",
     "sphinx.ext.autodoc",
     "sphinx.ext.autosummary",
     "sphinx.ext.intersphinx",
@@ -41,6 +45,9 @@ extensions = [
 templates_path = ["_templates"]
 exclude_patterns = [
     "_build",
+    "_ext",
+    "_theme_src",
+    "_themes",
     "Thumbs.db",
     ".DS_Store",
     "formal/*.tla",
@@ -150,19 +157,30 @@ sphinx_gallery_conf = {
 if _use_subsection_order:
     sphinx_gallery_conf["subsection_order"] = ExplicitOrder(_EXAMPLE_SUBSECTIONS)
 
-# -- HTML output (Furo) ------------------------------------------------------
+# -- HTML output (Astryx) ----------------------------------------------------
 
-html_theme = "furo"
+# The theme is in _themes/astryx. Its component markup and CSS are generated
+# from the Astryx packages: see _theme_src/build.mjs.
+html_theme = "astryx"
+html_theme_path = ["_themes"]
 html_title = f"Cascade Query {release}"
 html_static_path = ["_static"]
-html_css_files = ["custom.css"]
 
 html_theme_options = {
-    "source_repository": "https://github.com/hmatt1/cascade-query/",
+    "source_repository": "https://github.com/hmatt1/cascade-query",
     "source_branch": "main",
-    "source_directory": "docs/",
     "navigation_with_keys": True,
 }
+
+# Long signatures put one parameter on each line.
+maximum_signature_line_length = 80
+# Name methods in the page outline without repeating their class.
+toc_object_entries_show_parents = "hide"
+
+# -- Mermaid configuration ---------------------------------------------------
+
+# Size diagrams to their content instead of a fixed 500px box.
+mermaid_height = "auto"
 
 # -- Sphinx-copybutton configuration -----------------------------------------
 

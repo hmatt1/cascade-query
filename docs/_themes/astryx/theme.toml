@@ -1,0 +1,16 @@
+[theme]
+inherit = "basic"
+stylesheets = [
+    "astryx/fonts.css",
+    "astryx/reset.css",
+    "astryx/astryx.css",
+    "astryx/theme.css",
+    "astryx/icons.css",
+]
+sidebars = []
+# docs.css maps Pygments classes to Astryx's syntax tokens instead.
+pygments_style = { default = "none" }
+
+[options]
+source_repository = ""
+source_branch = "main"

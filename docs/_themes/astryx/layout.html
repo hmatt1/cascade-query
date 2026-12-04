@@ -1,0 +1,158 @@
+{%- import "components.html" as ui -%}
+
+{%- macro nav_children(items, prefix, depth) -%}
+  {%- for item in items %}
+    {%- if item.selected %}{{ ui.side_nav_child_selected(item.label, item.href, depth) }}
+    {%- else %}{{ ui.side_nav_child(item.label, item.href, depth) }}
+    {%- endif %}
+    {{- nav_children(item.children, prefix, depth + 1) }}
+  {%- endfor %}
+{%- endmacro -%}
+
+{%- macro nav_items(items, prefix) -%}
+  {%- for item in items %}
+    {%- set id = prefix ~ "-" ~ loop.index %}
+    {%- if item.children %}
+      {%- set group = ui.side_nav_group_selected if item.selected else ui.side_nav_group %}
+      {{- group(item.label, item.href, id, item.open, nav_children(item.children, id, 1)) }}
+    {%- elif item.selected %}{{ ui.side_nav_item_selected(item.label, item.href) }}
+    {%- else %}{{ ui.side_nav_item(item.label, item.href) }}
+    {%- endif %}
+  {%- endfor %}
+{%- endmacro -%}
+
+{%- macro navigation() -%}
+  {%- for section in nav_sections %}
+    {{- ui.side_nav_section(section.label, "nav-" ~ loop.index, nav_items(section.items, "nav-" ~ loop.index)) }}
+  {%- endfor %}
+{%- endmacro -%}
+
+{%- macro outline_links() -%}
+  {%- for item in outline_items %}
+    {%- if item.level == 2 %}{{ ui.outline_item_2(item.label, item.href) }}
+    {%- else %}{{ ui.outline_item_3(item.label, item.href) }}
+    {%- endif %}
+  {%- endfor %}
+{%- endmacro -%}
+
+{%- macro header_end() -%}
+  <form class="docs-search" role="search" action="{{ pathto('search') }}" method="get">
+    {{- ui.search_field("docs-search") -}}
+  </form>
+  {%- if theme_source_repository %}
+  <span class="docs-repository">{{ ui.link_button("GitHub", theme_source_repository) }}</span>
+  {%- endif %}
+  <span class="docs-theme-toggle">
+    {{- ui.dark_button('data-set-theme="dark"') }}
+    {{- ui.light_button('data-set-theme="light"') -}}
+  </span>
+{%- endmacro -%}
+
+{%- macro header_heading() -%}
+  <span class="docs-menu-button">{{ ui.menu_button('popovertarget="docs-sidebar"') }}</span>
+  {{- ui.top_nav_heading(project, pathto(root_doc)) }}
+  <span class="docs-version">{{ release|e }}</span>
+{%- endmacro -%}
+
+<!DOCTYPE html>
+<html lang="{{ language or 'en' }}" data-content_root="{{ content_root }}" {{ ui.root_attrs }}>
+  <head>
+    <meta charset="{{ encoding }}" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    {{- metatags }}
+    {%- block htmltitle %}
+    <title>{{ title|striptags|e }}{% if pagename != root_doc %} · {{ docstitle|e }}{% endif %}</title>
+    {%- endblock %}
+    <script>
+      // Before first paint, so a stored choice never flashes the other mode.
+      (() => {
+        const dark = matchMedia('(prefers-color-scheme: dark)');
+        const stored = () => {
+          try { return localStorage.getItem('docs-theme'); } catch { return null; }
+        };
+        const apply = () => {
+          document.documentElement.dataset.theme = stored() ?? (dark.matches ? 'dark' : 'light');
+        };
+        apply();
+        dark.addEventListener('change', apply);
+      })();
+    </script>
+    {%- block css %}
+    {%- for css in css_files if "pygments" not in css.filename|string %}
+    {{ css_tag(css) }}
+    {%- endfor %}
+    {%- endblock %}
+    {%- block scripts %}
+    {%- for js in script_files %}
+    {{ js_tag(js) }}
+    {%- endfor %}
+    {%- endblock %}
+    {%- if pageurl %}
+    <link rel="canonical" href="{{ pageurl|e }}" />
+    {%- endif %}
+    {%- if favicon_url %}
+    <link rel="icon" href="{{ favicon_url|e }}" />
+    {%- endif %}
+    {%- block linktags %}
+    <link rel="index" title="{{ _('Index') }}" href="{{ pathto('genindex') }}" />
+    <link rel="search" title="{{ _('Search') }}" href="{{ pathto('search') }}" />
+    {%- if next %}
+    <link rel="next" title="{{ next.title|striptags|e }}" href="{{ next.link|e }}" />
+    {%- endif %}
+    {%- if prev %}
+    <link rel="prev" title="{{ prev.title|striptags|e }}" href="{{ prev.link|e }}" />
+    {%- endif %}
+    {%- endblock %}
+    {%- block extrahead %}{% endblock %}
+  </head>
+  <body>
+    <a class="docs-skip" href="#content">Skip to content</a>
+    <header class="docs-header">{{ ui.top_nav(header_heading(), header_end()) }}</header>
+    <div class="docs-frame">
+      <aside class="docs-sidebar" id="docs-sidebar" popover>
+        <div class="docs-sidebar-close">{{ ui.close_button('popovertarget="docs-sidebar"') }}</div>
+        {{ ui.side_nav(navigation()) }}
+      </aside>
+      <div class="docs-page">
+        <main class="docs-main" id="content" tabindex="-1">
+          {%- if parents %}
+          {% set trail %}
+            {{- ui.breadcrumb(project, pathto(root_doc)) }}
+            {%- for parent in parents %}{{ ui.breadcrumb(parent.title|striptags|safe, parent.link) }}{% endfor %}
+            {{- ui.breadcrumb_current(title|striptags|safe) }}
+          {%- endset %}
+          <div class="docs-breadcrumbs">{{ ui.breadcrumbs(trail) }}</div>
+          {%- endif %}
+          {%- if outline_items|length > 1 %}
+          <details class="docs-outline-inline">
+            <summary>On this page</summary>
+            {{ ui.outline(outline_links()) }}
+          </details>
+          {%- endif %}
+          <article class="docs-article">
+            {%- block body %}{% endblock %}
+          </article>
+          <footer class="docs-footer">
+            {%- if prev or next %}
+            <nav class="docs-pager" aria-label="Previous and next page">
+              {%- if prev %}
+              <a class="docs-pager-link" rel="prev" href="{{ prev.link|e }}"><span>Previous</span>{{ prev.title|striptags }}</a>
+              {%- endif %}
+              {%- if next %}
+              <a class="docs-pager-link docs-pager-next" rel="next" href="{{ next.link|e }}"><span>Next</span>{{ next.title|striptags }}</a>
+              {%- endif %}
+            </nav>
+            {%- endif %}
+            <p class="docs-colophon">
+              {%- if show_copyright and copyright %}<span>© {{ copyright|e }}</span>{% endif %}
+              {%- if source_url %}<a href="{{ source_url|e }}">View source on GitHub</a>{% endif -%}
+            </p>
+          </footer>
+        </main>
+        {%- if outline_items|length > 1 %}
+        <aside class="docs-outline">{{ ui.outline(outline_links()) }}</aside>
+        {%- endif %}
+      </div>
+    </div>
+  </body>
+</html>
